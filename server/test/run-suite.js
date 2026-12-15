@@ -16,6 +16,7 @@ const suites = {
     'test-terminal-settings.js',
     'test-login-attempt-limiter.js',
     'test-login-ip-async.js',
+    'test-net-ip-info.js',
     'test-auth-session.js',
     'test-ws-auth.js',
     'test-ip-access.js',
