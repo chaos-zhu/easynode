@@ -26,7 +26,9 @@ async function runTool(definition, ctx, input, options) {
 
   try {
     const result = await definition.execute(ctx, input, { toolCallId, allowSensitiveOutput })
-    if (!result?.ok) {
+    // 已下发的终端命令即使中断，也有可供下一轮推理使用的结构化结果。
+    const outcome = definition.name === 'terminal_command' ? result?.outcome : undefined
+    if (!result?.ok && !outcome) {
       const error = result?.error || '工具执行失败'
       ctx.onToolEvent?.({ toolCallId, tool: definition.name, toolInfo: info, phase: 'error', error,
         durationMs: Date.now() - startedAt })
@@ -36,7 +38,7 @@ async function runTool(definition, ctx, input, options) {
     const { data, redacted } = allowSensitiveOutput
       ? { data: result.data, redacted: false }
       : redactDeep(result.data)
-    ctx.onToolEvent?.({ toolCallId, tool: definition.name, toolInfo: info, phase: 'done',
+    ctx.onToolEvent?.({ toolCallId, tool: definition.name, toolInfo: info, outcome, phase: outcome ? 'error' : 'done',
       durationMs: Date.now() - startedAt })
 
     if (redacted && data && typeof data === 'object' && !Array.isArray(data)) {

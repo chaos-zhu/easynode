@@ -9,6 +9,7 @@ const suites = {
   default: [
     'test-native-rdp-payload.js',
     'test-terminal-lifecycle.js',
+    'test-terminal-ai-command.js',
     'test-scheduled-tasks.js',
     'test-order-service.js',
     'test-onekey-execution.js',
@@ -41,9 +42,10 @@ const suites = {
     'test-ssl-cert-persistence.js'
   ],
   api: ['test-rest-api-auth.js'],
-  ws: ['test-terminal-lifecycle.js', 'test-ws-auth.js', 'test-ws-comprehensive.js'],
+  ws: ['test-terminal-lifecycle.js', 'test-terminal-ai-command.js', 'test-ws-auth.js', 'test-ws-comprehensive.js'],
   mobile: ['test-mobile-crypto.js', 'test-mobile-ssh-payload.js'],
   ai: [
+    'test-terminal-ai-command.js',
     'test-scheduled-tasks.js',
     'test-ai-config.js',
     'test-ai-session-run-lock.js',

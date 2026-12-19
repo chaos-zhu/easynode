@@ -530,6 +530,7 @@ export async function runTurn(params) {
         command: input.command,
         explanation: input.explanation,
         toolCallId: input.toolCallId,
+        allowSensitive: ctx.sensitiveOutputs.has(input.toolCallId),
         emit,
         signal
       })
@@ -541,6 +542,7 @@ export async function runTurn(params) {
           tool: event.tool,
           durationMs: event.durationMs,
           failed: event.phase === 'error' || undefined,
+          ...(event.outcome ? { outcome: event.outcome } : {}),
           toolInfo: event.toolInfo
         }
       }

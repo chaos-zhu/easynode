@@ -72,7 +72,11 @@
       <template v-for="(part, index) in message.parts" :key="`${message.id}-${index}`">
         <ReasoningBlock v-if="part.type === 'reasoning'" :part="part" />
 
-        <ToolCallCard v-else-if="part.type === 'tool'" :part="part" />
+        <ToolCallCard
+          v-else-if="part.type === 'tool'"
+          :part="part"
+          @interrupt="emit('interrupt-tool', part)"
+        />
 
         <MarkdownRender
           v-else-if="part.text"
@@ -86,7 +90,7 @@
         />
       </template>
 
-      <div v-if="waitingForModel" class="placeholder">
+      <div v-if="waitingForModel && !hasPendingTool" class="placeholder">
         <el-icon class="is_spin"><Loading /></el-icon>
         <span>正在分析工具结果…</span>
       </div>
@@ -191,13 +195,15 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['start-edit', 'cancel-edit', 'confirm-edit', 'regenerate', 'fork',])
+const emit = defineEmits(['start-edit', 'cancel-edit', 'confirm-edit', 'regenerate', 'fork', 'interrupt-tool',])
 
 // Drawer 被 teleport 到 body 后，仍以 html.dark 作为兜底主题来源。
 const isDark = computed(() => $store.isDark || document.documentElement.classList.contains('dark'))
 const editingText = ref('')
 const editInputRef = ref(null)
 
+const hasPendingTool = computed(() => props.message.parts.some(part =>
+  part.type === 'tool' && ['running', 'awaiting-approval',].includes(part.status)))
 const userText = computed(() => props.message.parts.map((part) => part.text || '').join(''))
 const messageTimestamp = computed(() => Number(props.message.createdAt) || 0)
 const formattedTime = computed(() => (

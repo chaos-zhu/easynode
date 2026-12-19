@@ -82,7 +82,7 @@ const emit = defineEmits(['inputCommand', 'reset-long-press', 'tab-focus', 'sync
 
 const socket = shallowRef(null)
 const aiCommandRequests = new Map()
-const AI_CANCEL_CONFIRM_TIMEOUT_MS = 10 * 1000
+const AI_CANCEL_CONFIRM_TIMEOUT_MS = 12 * 1000 // 服务端等待退出标记 10 秒，预留网络时间
 // const commandHistoryList = ref([])
 // xterm / addon 的内部注册表依赖对象身份，不能使用 Vue 深层代理。
 const term = shallowRef(null)
@@ -197,6 +197,30 @@ const getCommand = async () => {
   if (data) initCommand.value = data
 }
 
+function finishAiCommand(requestId, result) {
+  const request = aiCommandRequests.get(requestId)
+  if (!request) return
+  aiCommandRequests.delete(requestId)
+  clearTimeout(request.timeout)
+  clearTimeout(request.cancelTimer)
+  request.resolve(result)
+}
+
+function failAiCommand(requestId, error) {
+  const request = aiCommandRequests.get(requestId)
+  if (!request) return
+  const { progress, startedAt, interruptDurationMs } = request
+  finishAiCommand(requestId, {
+    ok: false,
+    error,
+    outcome: request.cancelPromise ? 'interrupt_unconfirmed'
+      : progress?.phase === 'interrupting' ? 'timeout_unconfirmed' : 'connection_lost',
+    output: progress?.output,
+    durationMs: startedAt === undefined ? undefined : Date.now() - startedAt,
+    interruptDurationMs
+  })
+}
+
 const closeTerminalSocket = () => {
   if (resumePromptTimer !== null) {
     clearTimeout(resumePromptTimer)
@@ -207,10 +231,8 @@ const closeTerminalSocket = () => {
   socketConnected.value = false
   currentSocket?.removeAllListeners()
   currentSocket?.close()
-  for (const [requestId, request,] of aiCommandRequests.entries()) {
-    aiCommandRequests.delete(requestId)
-    clearTimeout(request.timeout)
-    request.resolve({ ok: false, error: '终端连接已断开，无法读取命令输出' })
+  for (const requestId of aiCommandRequests.keys()) {
+    failAiCommand(requestId, '终端连接已断开，无法确认命令状态')
   }
 }
 
@@ -272,7 +294,7 @@ const connectIO = () => {
     $notification({ title: '原终端会话无法恢复', message: `${ message }，正在重新创建终端`, type: 'warning' })
   }, true)
 
-  onSocketEvent('terminal_resumed', ({ sessionId: sid, bufferedOutput }) => {
+  onSocketEvent('terminal_resumed', ({ sessionId: sid, bufferedOutput, skipResumeEnter }) => {
     sessionResumed = true
     sessionId.value = sid
     curStatus.value = CONNECT_SUCCESS
@@ -280,6 +302,7 @@ const connectIO = () => {
     writeTerminalOutput('\r\n\x1b[92m═══ 终端已从挂起状态恢复 ═══\x1b[0m\r\n')
     currentSocket.emit('resize', { rows: term.value.rows, cols: term.value.cols })
 
+    if (skipResumeEnter) return
     // 延迟回车只属于当前恢复的连接，重连/关闭后不能发送到新 shell。
     resumePromptTimer = setTimeout(() => {
       resumePromptTimer = null
@@ -304,14 +327,14 @@ const connectIO = () => {
     if (command) writeTerminalOutput(`${ command }\r\n`)
   })
   onSocketEvent('terminal_ai_command_progress', (payload = {}) => {
-    aiCommandRequests.get(payload.requestId)?.onProgress?.(payload)
-  })
-  onSocketEvent('terminal_ai_command_result', (payload = {}) => {
     const request = aiCommandRequests.get(payload.requestId)
     if (!request) return
-    aiCommandRequests.delete(payload.requestId)
-    clearTimeout(request.timeout)
-    request.resolve(payload)
+    request.progress = payload
+    if (Number.isFinite(payload.durationMs)) request.startedAt ??= Date.now() - payload.durationMs
+    request.onProgress?.(payload)
+  })
+  onSocketEvent('terminal_ai_command_result', (payload = {}) => {
+    finishAiCommand(payload.requestId, payload)
   })
   onSocketEvent('terminal_connect_shell_success', () => {
     curStatus.value = CONNECT_SUCCESS
@@ -1049,6 +1072,9 @@ const executeAiCommand = (command, options = {}) => {
   if (!socket.value?.connected || curStatus.value !== CONNECT_SUCCESS) {
     return { ok: false, error: '终端连接已断开，无法执行指令' }
   }
+  if (term.value?.buffer?.active?.type === 'alternate') {
+    return { ok: false, error: '终端正在运行全屏程序，命令未提交' }
+  }
   const input = String(command || '').trim()
   if (!input) return { ok: false, error: '终端命令不能为空' }
 
@@ -1062,10 +1088,8 @@ const executeAiCommand = (command, options = {}) => {
     resolveRequest = resolve
   })
   const timeout = setTimeout(() => {
-    if (!aiCommandRequests.has(requestId)) return
-    aiCommandRequests.delete(requestId)
-    resolveRequest({ ok: false, error: '等待终端命令结果超时' })
-  }, 61 * 60 * 1000)
+    failAiCommand(requestId, '等待终端命令结果超时')
+  }, 62 * 60 * 1000)
 
   aiCommandRequests.set(requestId, {
     resolve: resolveRequest,
@@ -1089,31 +1113,23 @@ const executeAiCommand = (command, options = {}) => {
 const cancelAiCommand = (requestId) => {
   const request = requestId ? aiCommandRequests.get(requestId) : null
   if (!request) return Promise.resolve({ ok: false, error: '终端命令请求已结束，无法确认中断状态' })
-  if (!socket.value?.connected) {
-    return Promise.resolve({ ok: false, error: '终端连接已断开，无法确认远端命令已停止' })
-  }
   if (request.cancelPromise) return request.cancelPromise
-
-  let confirmTimer
-  const timeout = new Promise((resolve) => {
-    confirmTimer = setTimeout(() => resolve({
-      ok: false,
-      error: '在 10 秒内未收到终端结束确认，远端命令可能仍在运行'
-    }), AI_CANCEL_CONFIRM_TIMEOUT_MS)
+  if (request.startedAt !== undefined) request.interruptDurationMs = Date.now() - request.startedAt
+  // 两种停止方式共享一次发送和同一个最终结果。只有停止整轮时才丢弃工具结果。
+  request.cancelPromise = request.promise.then(result => {
+    const confirmed = result.ok || ['interrupted', 'completed_after_interrupt', 'timeout', 'cancelled_before_start',].includes(result.outcome)
+    return confirmed ? { ok: true, exitCode: result.exitCode }
+      : { ok: false, error: result.error || '终端未确认命令已停止' }
   })
-
+  request.cancelTimer = setTimeout(() => {
+    failAiCommand(requestId, '未收到退出确认，远端命令可能仍在运行')
+  }, AI_CANCEL_CONFIRM_TIMEOUT_MS)
   try {
-    socket.value.emit('ai_terminal_command_cancel', { requestId })
+    if (socket.value?.connected) socket.value.emit('ai_terminal_command_cancel', { requestId })
+    else failAiCommand(requestId, '终端连接已断开，无法确认命令已停止')
   } catch (error) {
-    return Promise.resolve({ ok: false, error: `发送中断请求失败: ${ error.message }` })
+    failAiCommand(requestId, `发送中断请求失败：${ error.message }`)
   }
-
-  request.cancelPromise = Promise.race([
-    request.promise.then((result) => result?.ok
-      ? { ok: true, exitCode: result.exitCode }
-      : { ok: false, error: result?.error || '终端未确认远端命令已停止' }),
-    timeout,
-  ]).finally(() => clearTimeout(confirmTimer))
   return request.cancelPromise
 }
 

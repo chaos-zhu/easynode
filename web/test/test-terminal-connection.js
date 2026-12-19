@@ -6,6 +6,7 @@ import { parse } from '@vue/compiler-sfc'
 import { computed, ref, shallowRef, isProxy } from 'vue'
 import xterm from '@xterm/xterm'
 import { createDefaultTerminalSettings } from '../src/utils/terminal-settings.js'
+import { createTerminalCommandHandlers, resolveTerminalRequestId } from '../src/composables/agentTerminal.js'
 import { getTerminalSelectionText } from '../src/utils/terminal-links.js'
 
 // 执行组件自身的 setup，替换浏览器和网络依赖，测试真实连接/命令入口。
@@ -72,6 +73,7 @@ function createHarness({ autoReconnect = true, resumeSessionId = null, copySucce
     useMobileWidth: () => ({ isMobileScreen: { value: false } }),
     useContextMenu: () => ({ isVisible: { value: false }, showMenu: (event, menu) => menus.push(menu) }),
     getTerminalSelectionText,
+    resolveTerminalRequestId,
     clipboard: { copy: async text => { copied.push(text); return copySuccess } },
     isDockerId: () => false,
     isDockerComposeYml: () => false,
@@ -95,7 +97,7 @@ function createHarness({ autoReconnect = true, resumeSessionId = null, copySucce
     window: { removeEventListener: () => {} },
     console: { log: () => {}, warn: () => {}, error: () => {} }
   }
-  const terminal = runInNewContext(`${ setup }\nglobalThis.terminalHarness = { connectIO, reconnectTerminal, inputCommand, term, initCommand, curStatus, socket, handleRightClick }`, context)
+  const terminal = runInNewContext(`${ setup }\nglobalThis.terminalHarness = { connectIO, reconnectTerminal, inputCommand, term, initCommand, curStatus, socket, handleRightClick, executeAiCommand, cancelAiCommand }`, context)
   terminal.term.value = { rows: 40, cols: 120, write: output => outputs.push(output), dispose: () => {} }
   return {
     terminal,
@@ -112,6 +114,53 @@ function createHarness({ autoReconnect = true, resumeSessionId = null, copySucce
       callbacks.forEach(callback => callback())
     }
   }
+}
+
+{
+  const panels = [createHarness(), createHarness(),]
+  for (const panel of panels) {
+    panel.terminal.connectIO()
+    panel.sockets[0].receive('terminal_connect_shell_success')
+  }
+  let focus = 0
+  const handlers = createTerminalCommandHandlers(() => panels[focus].terminal, 'host')
+  const requestId = 'split'
+  const result = handlers.onTerminalCommand({ requestId, command: 'sleep 60', hostId: 'host' })
+  focus = 1
+  const cancel = handlers.onTerminalCommandCancel({ requestId })
+  assert.equal(panels[0].sockets[0].messages('ai_terminal_command_cancel').length, 1)
+  assert.equal(panels[1].sockets[0].messages('ai_terminal_command_cancel').length, 0)
+  panels[0].sockets[0].receive('terminal_ai_command_result', { requestId, outcome: 'interrupted' })
+  assert.equal((await result).outcome, 'interrupted')
+  assert.equal((await cancel).ok, true)
+  assert.equal(handlers.onTerminalCommandCancel({ requestId }).ok, false)
+  panels.forEach(panel => panel.unmount())
+}
+
+for (const mode of ['confirmed', 'disconnect', 'timeout',]) {
+  const h = createHarness()
+  h.terminal.connectIO()
+  const socket = h.sockets[0]
+  socket.receive('terminal_connect_shell_success')
+  const requestId = 'slow-command'
+  const command = h.terminal.executeAiCommand('sleep 60', { requestId })
+  socket.receive('terminal_ai_command_progress', { requestId, phase: 'running', durationMs: 31000, output: 'partial' })
+  const cancel = h.terminal.cancelAiCommand(requestId)
+  assert.equal(h.terminal.cancelAiCommand(requestId), cancel)
+  assert.equal(socket.messages('ai_terminal_command_cancel').length, 1)
+  if (mode === 'confirmed') {
+    socket.receive('terminal_ai_command_result', { requestId, ok: false, outcome: 'interrupted', exitCode: 130, output: 'partial' })
+  } else if (mode === 'disconnect') {
+    socket.receive('disconnect', 'transport close')
+  } else {
+    Array.from(h.timers.values()).at(-1)()
+  }
+  const result = await command
+  assert.equal(result.outcome, mode === 'confirmed' ? 'interrupted' : 'interrupt_unconfirmed')
+  assert.equal(result.output, 'partial')
+  assert.equal((await cancel).ok, mode === 'confirmed')
+  if (mode !== 'disconnect') assert.equal(h.timers.size, 0)
+  h.unmount()
 }
 
 const command = 'docker compose -f /root/pansou/docker-compose.yml pull && docker compose -f /root/pansou/docker-compose.yml down && docker compose -f /root/pansou/docker-compose.yml up -d\n'
@@ -226,6 +275,13 @@ resumed.terminal.reconnectTerminal(false, '重新连接中...')
 assert.equal(resumed.sockets.at(-1).messages('ws_terminal')[0].args[0].forceNew, true, '回退后不再反复请求失效会话')
 assert.equal(resumed.sockets.at(-1).messages('ws_terminal')[0].args[0].resumeSessionId, undefined)
 resumed.unmount()
+
+const runningResume = createHarness({ resumeSessionId: 'session' })
+runningResume.terminal.connectIO()
+runningResume.sockets[0].receive('terminal_resumed', { ...resumePayload, skipResumeEnter: true })
+runningResume.flushTimers()
+assert.equal(runningResume.sockets[0].messages('input').length, 0, '恢复未结束的 AI 命令时禁止自动回车')
+runningResume.unmount()
 
 const interruptedResume = createHarness({ resumeSessionId: 'session' })
 interruptedResume.terminal.connectIO()

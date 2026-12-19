@@ -142,6 +142,7 @@
             @confirm-edit="handleConfirmEdit"
             @regenerate="handleRegenerate"
             @fork="handleFork"
+            @interrupt-tool="interruptTerminalCommand"
           />
 
           <p v-if="state.error" class="turn_error">{{ state.error }}</p>
@@ -209,6 +210,7 @@ import ModeSwitcher from '@/components/ai-agent/mode-switcher.vue'
 import ModelSelect from '@/components/ai-agent/model-select.vue'
 import SessionList from '@/components/ai-agent/session-list.vue'
 import AssistantInfoPopover from '@/components/ai-agent/assistant-info-popover.vue'
+import { createTerminalCommandHandlers } from '@/composables/agentTerminal'
 import { useAgentSession } from '@/composables/useAgentSession'
 import { findPreviousUserMessage, findUserTurnIndex, messageText } from '@/composables/agentMessages'
 import { useStickyBottom } from '@/composables/useStickyBottom'
@@ -248,6 +250,7 @@ const {
   connect,
   send,
   stop,
+  interruptTerminalCommand,
   dismissPlusRequired,
   pausePlusRequiredTimer,
   resumePlusRequiredTimer,
@@ -264,13 +267,7 @@ const {
 } = useAgentSession({
   scope: 'terminal',
   hostId: props.host.id,
-  onTerminalCommand: ({ command, hostId, requestId, reportProgress }) => {
-    if (hostId !== props.host.id) return { ok: false, error: '终端命令目标已变化' }
-    return props.terminal()?.executeAiCommand(command, { requestId, onProgress: reportProgress }) || { ok: false, error: '当前终端不可用' }
-  },
-  onTerminalCommandCancel: ({ requestId }) => {
-    return props.terminal()?.cancelAiCommand?.(requestId) || { ok: false, error: '当前终端不可用，无法确认命令已停止' }
-  }
+  ...createTerminalCommandHandlers(() => props.terminal(), props.host.id)
 })
 
 const {

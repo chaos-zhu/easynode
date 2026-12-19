@@ -600,6 +600,15 @@ export async function readOutputTool(ctx, input) {
 
 // ---------------------------------------------------------- Web 终端命令
 
+const TERMINAL_NOTES = {
+  interrupted: '用户请求中断，终端已确认命令退出。请结合已有输出继续分析。',
+  completed_after_interrupt: '请求中断后收到了退出码，请根据实际结果继续分析。',
+  interrupt_unconfirmed: '已请求中断，尚未确认命令停止。请先核实终端状态。',
+  timeout: '命令达到执行时限，终端已确认退出。',
+  timeout_unconfirmed: '等待命令超时，尚未确认停止。请先核实终端状态。',
+  connection_lost: '终端连接已断开，命令执行状态未知，请先核实。'
+}
+
 export async function terminalCommand(ctx, input, options = {}) {
   if (ctx.scope !== 'terminal' || !ctx.requestTerminalDispatch) {
     return fail('当前会话不支持向 Web 终端提交命令')
@@ -609,13 +618,23 @@ export async function terminalCommand(ctx, input, options = {}) {
   }
   const operation = preparedOperation(ctx, options.toolCallId)
   if (!operation) return fail('缺少本次命令对应的有效分析结果')
+  let result
   if (operation.effect !== Effect.READ) {
-    return executeRestrictedTool('terminal_command', ctx, input, options)
+    // Plus 保留原有鉴权、执行与成功审计路径。仅当此次下发确实返回中断
+    // 状态时，补全旧执行器 fail() 未携带的输出和审计数据。
+    const restricted = await executeRestrictedTool('terminal_command', {
+      ...ctx,
+      async requestTerminalDispatch(payload) {
+        result = await ctx.requestTerminalDispatch(payload)
+        return result
+      }
+    }, input, options)
+    if (!result?.outcome) return restricted
+  } else {
+    await resolveHostAccess(input.hostId, ctx, operation.effect)
+    result = await ctx.requestTerminalDispatch({ ...input, toolCallId: options.toolCallId })
   }
-  await resolveHostAccess(input.hostId, ctx, operation.effect)
-
-  const result = await ctx.requestTerminalDispatch({ ...input, toolCallId: options.toolCallId })
-  if (!result.ok) return fail(result.error || '终端未能接收命令')
+  if (!result.ok && !result.outcome) return fail(result.error || '终端未能接收命令')
 
   writeAudit({
     action: ACTION.EXEC,
@@ -627,7 +646,11 @@ export async function terminalCommand(ctx, input, options = {}) {
     command: input.command,
     mode: ctx.terminalPermission,
     effect: operation.effect,
-    risk: operation.risk
+    risk: operation.risk,
+    outcome: result.outcome || 'completed',
+    exitCode: result.exitCode,
+    durationMs: result.durationMs,
+    toolCallId: options.toolCallId
   })
 
   const stdout = fit(result.output || '', {
@@ -636,18 +659,23 @@ export async function terminalCommand(ctx, input, options = {}) {
     command: input.command
   }, { allowSensitive: options.allowSensitiveOutput })
 
-  return ok({
+  const elapsed = result.interruptDurationMs ?? result.durationMs
+  const duration = Number.isFinite(elapsed) ? `命令已运行 ${ Math.floor(elapsed / 1000) } 秒。` : ''
+  const data = {
     submitted: true,
+    outcome: result.outcome,
+    interruptDurationMs: result.interruptDurationMs,
     hostName: ctx.hosts[0]?.name,
     command: input.command,
     stdout: stdout.text,
     stdoutHandle: stdout.handle || undefined,
-    outputTruncated: stdout.truncated || undefined,
+    outputTruncated: stdout.truncated || result.truncated || undefined,
     capturedAt: result.capturedAt,
     durationMs: result.durationMs,
     exitCode: result.exitCode,
-    note: '命令已在当前 Web 终端完成；以下内容仅包含本次命令的输出。'
-  })
+    note: result.outcome ? duration + TERMINAL_NOTES[result.outcome] : '命令已在当前 Web 终端完成；以下内容仅包含本次命令的输出。'
+  }
+  return result.outcome ? { ok: false, outcome: result.outcome, data } : ok(data)
 }
 
 export const EXECUTORS = {

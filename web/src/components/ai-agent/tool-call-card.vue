@@ -24,15 +24,30 @@
         {{ part.approval.approved ? (part.approval.cached ? '本会话已授权' : '已批准') : '已拒绝' }}
       </span>
 
-      <span v-if="isRunningWithProgress" class="progress_tag">实时输出</span>
+      <span v-if="isRunningWithProgress && !terminalStatus" class="progress_tag">实时输出</span>
 
-      <span v-if="part.durationMs !== undefined" class="duration">{{ formattedDuration }}</span>
+      <span v-if="part.durationMs !== undefined && !terminalStatus" class="duration">{{ formattedDuration }}</span>
 
       <el-icon v-if="part.status === 'running'" class="status_icon is_spin"><Loading /></el-icon>
       <el-icon v-else-if="part.status === 'awaiting-approval'" class="status_icon is_waiting"><Clock /></el-icon>
       <el-icon v-else-if="part.status === 'done'" class="status_icon is_ok"><CircleCheck /></el-icon>
       <el-icon v-else-if="part.status === 'denied'" class="status_icon is_denied"><CircleClose /></el-icon>
       <el-icon v-else class="status_icon is_error"><WarningFilled /></el-icon>
+    </div>
+
+    <div v-if="terminalStatus" class="terminal_status">
+      <span role="status">{{ terminalStatus }}</span>
+      <span v-if="elapsed" class="elapsed">{{ elapsed }}</span>
+      <el-button
+        v-if="canInterrupt || interrupting"
+        size="small"
+        type="danger"
+        text
+        :disabled="interrupting"
+        @click="emit('interrupt')"
+      >
+        中断命令
+      </el-button>
     </div>
 
     <div v-if="expanded" class="tool_body">
@@ -51,7 +66,7 @@
       </div>
 
       <div v-else-if="isRunningWithProgress" class="body_section">
-        <div class="section_label">实时终端输出</div>
+        <div class="section_label">最近终端输出</div>
         <pre class="section_content">{{ part.progressOutput }}</pre>
       </div>
 
@@ -74,7 +89,7 @@
 </template>
 
 <script setup>
-import { ref, computed, getCurrentInstance } from 'vue'
+import { ref, computed, getCurrentInstance, watch } from 'vue'
 import { ArrowRight, Loading, CircleCheck, CircleClose, WarningFilled, Clock, CopyDocument } from '@element-plus/icons-vue'
 import clipboard from '@/utils/clipboard'
 
@@ -86,6 +101,8 @@ const props = defineProps({
     required: true
   }
 })
+
+const emit = defineEmits(['interrupt',])
 
 // 所有工具卡片默认折叠，展开状态仅由用户点击控制。
 const expanded = ref(false)
@@ -140,9 +157,49 @@ const formattedDuration = computed(() => {
   return ms < 1000 ? `${ ms }ms` : `${ (ms / 1000).toFixed(1) }s`
 })
 
+const terminalRunning = computed(() => props.part.tool === 'terminal_command' && props.part.status === 'running')
+const interrupting = computed(() => terminalRunning.value && props.part.terminalPhase === 'interrupting')
+const now = ref(Date.now())
+watch(() => terminalRunning.value && props.part.startedAt, (start, _, onCleanup) => {
+  if (!start) return
+  now.value = Date.now()
+  const timer = setInterval(() => { now.value = Date.now() }, 1000)
+  onCleanup(() => clearInterval(timer))
+}, { immediate: true })
+
+const duration = computed(() => terminalRunning.value && props.part.startedAt
+  ? Math.max(props.part.durationMs || 0, now.value - props.part.startedAt) : props.part.durationMs)
+const elapsed = computed(() => {
+  if (!Number.isFinite(duration.value)) return ''
+  const seconds = Math.floor(duration.value / 1000)
+  return [Math.floor(seconds / 60), seconds % 60,].map(n => String(n).padStart(2, '0')).join(':')
+})
+const canInterrupt = computed(() => terminalRunning.value && props.part.terminalPhase === 'running'
+  && props.part.requestId && duration.value >= 30000)
+const terminalStatus = computed(() => {
+  if (props.part.tool !== 'terminal_command') return ''
+  if (interrupting.value) return '正在等待退出确认…'
+  if (terminalRunning.value) {
+    if (props.part.terminalPhase === 'waiting') return '等待 Shell 就绪…'
+    if (props.part.terminalPhase === 'submitted') return '已提交，等待命令启动…'
+    if (props.part.terminalPhase === 'running') return canInterrupt.value ? '执行时间较长' : '执行中'
+  }
+  const output = props.part.output
+  switch (output?.outcome) {
+    case 'interrupted': return '已中断'
+    case 'completed_after_interrupt': return '中断请求后命令已退出'
+    case 'timeout': return '执行超时，命令已退出'
+    case 'connection_lost':
+    case 'timeout_unconfirmed':
+    case 'interrupt_unconfirmed': return '未确认命令已停止，请查看终端'
+    default: return output?.error || ''
+  }
+})
+
 const formattedInput = computed(() => stringify(props.part.input))
 
-const hasOutput = computed(() => props.part.output !== undefined && props.part.output !== null)
+const hasOutput = computed(() => props.part.output !== undefined && props.part.output !== null
+  && !(props.part.tool === 'terminal_command' && props.part.output.error))
 const isRunningWithProgress = computed(() => props.part.status === 'running' && Boolean(props.part.progressOutput))
 
 const formattedOutput = computed(() => {
@@ -315,6 +372,19 @@ async function copyOutput() {
         animation: tool_spin 1s linear infinite;
       }
     }
+  }
+
+  .terminal_status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px 6px;
+    min-height: 24px;
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+
+    .elapsed { font-variant-numeric: tabular-nums; }
+    .el-button { margin-left: auto; }
   }
 
   .tool_body {

@@ -240,8 +240,8 @@ export default (httpServer) => {
     })
 
     socket.on('ws_terminal_command_result', (payload = {}) => {
-      const result = resolveTerminalDispatch(payload.requestId, payload)
-      if (!result.ok) emit({ type: 'error', message: result.error })
+      // 迟到的命令结果不能把下一轮对话标成失败。
+      resolveTerminalDispatch(payload.requestId, payload)
     })
 
     socket.on('ws_terminal_command_progress', (payload = {}) => {

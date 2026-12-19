@@ -105,7 +105,7 @@ export function useAgentSession(config = {}) {
   }
 
   const cancelledTerminalRequests = new Set()
-  const activeTerminalRequests = new Set()
+  const activeTerminalRequests = new Map()
   const pendingTerminalCancellations = new Set()
   let deferredTerminalEndEvent = null
   let plusRequiredTimer = null
@@ -347,7 +347,7 @@ export function useAgentSession(config = {}) {
 
   async function handleTerminalCommand(event) {
     if (!socket.value || scope !== 'terminal') return
-    activeTerminalRequests.add(event.requestId)
+    activeTerminalRequests.set(event.requestId, event.toolCallId)
     let result = { ok: false, error: '当前不在终端 AI 会话中' }
     try {
       result = await config.onTerminalCommand?.({
@@ -355,6 +355,7 @@ export function useAgentSession(config = {}) {
         reportProgress: (progress = {}) => {
           socket.value?.emit('ws_terminal_command_progress', {
             requestId: event.requestId,
+            phase: progress.phase,
             output: progress.output,
             capturedAt: progress.capturedAt,
             durationMs: progress.durationMs
@@ -381,7 +382,10 @@ export function useAgentSession(config = {}) {
       output: result.output,
       capturedAt: result.capturedAt,
       durationMs: result.durationMs,
-      exitCode: result.exitCode
+      exitCode: result.exitCode,
+      outcome: result.outcome,
+      truncated: result.truncated,
+      interruptDurationMs: result.interruptDurationMs
     })
   }
 
@@ -413,8 +417,22 @@ export function useAgentSession(config = {}) {
     }
   }
 
+  async function interruptTerminalCommand(part) {
+    if (scope !== 'terminal' || part.status !== 'running' || part.terminalPhase !== 'running'
+      || !part.requestId || activeTerminalRequests.get(part.requestId) !== part.toolCallId) return
+    part.terminalPhase = 'interrupting'
+    try {
+      const result = await config.onTerminalCommandCancel?.({ requestId: part.requestId })
+      if (result?.ok || !activeTerminalRequests.has(part.requestId)) return
+      state.terminalCancelWarning = result?.error || '无法确认命令已停止'
+    } catch (error) {
+      state.terminalCancelWarning = error.message
+    }
+    if (part.status === 'running') part.terminalPhase = 'running'
+  }
+
   function cancelActiveTerminalRequests(reason) {
-    for (const requestId of activeTerminalRequests) {
+    for (const requestId of activeTerminalRequests.keys()) {
       handleTerminalCommandCancel({ requestId, reason })
     }
   }
@@ -530,6 +548,7 @@ export function useAgentSession(config = {}) {
     disconnect,
     send,
     stop,
+    interruptTerminalCommand,
     dismissPlusRequired,
     pausePlusRequiredTimer,
     resumePlusRequiredTimer,

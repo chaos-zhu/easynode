@@ -95,6 +95,59 @@ try {
 }
 console.log('全局助手发送、旧历史与分支恢复、终端请求协议回归通过')
 
+{
+  let complete
+  const cancels = []
+  const h = harness({
+    scope: 'terminal', hostId: 'current-host',
+    onTerminalCommand: ({ reportProgress }) => {
+      reportProgress({ phase: 'running', durationMs: 35000 })
+      return new Promise(resolve => { complete = resolve })
+    },
+    onTerminalCommandCancel: ({ requestId }) => {
+      cancels.push(requestId)
+      complete({ ok: false, outcome: 'interrupted', durationMs: 35000, output: 'partial' })
+      return { ok: true }
+    }
+  })
+  try {
+    const receive = event => h.socket.receive('agent_event', event)
+    const toolCallId = 'terminal-1'
+    const requestId = 'cmd-1'
+    receive({ type: 'turn_start' })
+    receive({ type: 'tool_call', tool: 'terminal_command', toolCallId })
+    receive({ type: 'terminal_command_request', toolCallId, requestId })
+    const progress = h.socket.sent.at(-1)
+    assert.equal(progress.name, 'ws_terminal_command_progress')
+    receive({ type: 'terminal_command_progress', toolCallId, ...progress.payload })
+    const part = h.session.state.messages.at(-1).parts[0]
+    h.session.interruptTerminalCommand({ ...part, toolCallId: 'unrelated' })
+    h.session.interruptTerminalCommand(part)
+    receive({ type: 'terminal_command_progress', toolCallId, ...progress.payload })
+    await h.session.interruptTerminalCommand(part)
+    assert.deepEqual(cancels, [requestId,])
+    assert.equal(h.socket.sent.some(item => item.name === 'ws_agent_stop'), false)
+    const result = h.socket.sent.find(item => item.name === 'ws_terminal_command_result')
+    assert.equal(result.payload.outcome, 'interrupted')
+    assert.equal(result.payload.output, 'partial')
+    const output = { outcome: 'interrupted', stdout: 'partial', durationMs: 35000 }
+    receive({ type: 'tool_result', toolCallId, output })
+    receive({ type: 'terminal_command_progress', toolCallId, ...progress.payload })
+    assert.equal(part.status, messages.ToolStatus.INTERRUPTED)
+    assert.equal(h.session.state.running, true)
+    receive({ type: 'text_delta', text: '继续分析' })
+    assert.equal(h.session.state.messages.at(-1).parts.at(-1).text, '继续分析')
+    const restored = messages.fromModelMessages([
+      { role: 'assistant', content: [{ type: 'tool-call', toolName: 'terminal_command', toolCallId },] },
+      { role: 'tool', content: [{ type: 'tool-result', toolCallId, output: { type: 'json', value: output } },] },
+    ])
+    assert.equal(restored[0].parts[0].status, part.status)
+    assert.equal(restored[0].parts[0].durationMs, 35000)
+  } finally {
+    h.close()
+  }
+}
+
 for (const failRefresh of [false, true,]) {
   const h = harness({ failRefresh })
   try {

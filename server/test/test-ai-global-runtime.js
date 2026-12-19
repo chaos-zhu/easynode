@@ -8,11 +8,13 @@ const originalCwd = process.cwd()
 const testDir = fs.mkdtempSync(path.join(os.tmpdir(), 'easynode-global-agent-'))
 fs.mkdirSync(path.join(testDir, 'app/db'), { recursive: true })
 process.chdir(testDir)
-global.logger = { warn() {}, info() {}, error() {} }
+const audit = []
+global.logger = { warn() {}, info(line) { audit.push(line) }, error() {} }
 
 const { HostListDB, AIConfigDB, ScriptGroupDB, GroupDB, KeyDB, ScriptsDB, ScheduledTaskDB } = await import('../app/utils/db-class.js')
 const { runTurn } = await import('../app/ai/runtime.js')
 const { createSession, appendTurn, getSession, forkSession } = await import('../app/ai/session-store.js')
+const { resolveTerminalDispatch } = await import('../app/ai/terminal-dispatch.js')
 const { resolveApproval } = await import('../app/ai/approval.js')
 const hostDB = new HostListDB().getInstance()
 await new AIConfigDB().getInstance().insertAsync({
@@ -51,7 +53,7 @@ globalThis.fetch = async (url, init) => {
   return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 }
 
-async function turn(params, responses, approve = false) {
+async function turn(params, responses, approve = false, onEvent) {
   replies = [...responses]
   requests = []
   const events = []
@@ -64,6 +66,7 @@ async function turn(params, responses, approve = false) {
     usedHostIds,
     emit(event) {
       events.push(event)
+      onEvent?.(event)
       if (event.type === 'approval_request') resolveApproval(event.requestId, { approved: approve })
     }
   })
@@ -379,6 +382,31 @@ try {
   assert.equal(bound.events.filter(event => event.type === 'approval_request').length, 0)
   assert.equal(bound.usedHostIds.size, 0)
   assert.ok(bound.events.every(event => !event.targetHost))
+  const interrupted = call('terminal_command', { hostId: open._id, command: 'uptime' })
+  const secret = 'dummy-example-value'
+  const continuation = await turn({
+    sessionId: terminal.id, scope: 'terminal', hostIds: [open._id], terminalHostId: open._id,
+    terminalPermission: 'review', terminalContext: { output: '', hostName: open.name }
+  }, [interrupted, '继续分析'], false, event => {
+    if (event.type !== 'terminal_command_request') return
+    assert.equal(event.toolCallId, interrupted.id)
+    resolveTerminalDispatch(event.requestId, {
+      ok: false, outcome: 'interrupted', durationMs: 49000, interruptDurationMs: 48000, exitCode: 130,
+      output: 'partial output\napi_key=' + secret + '\n' + '.'.repeat(6143 - secret.length)
+    })
+  })
+  const output = continuation.events.find(event => event.type === 'tool_result').output
+  assert.equal(output.outcome, 'interrupted')
+  assert.match(output.note, /已运行 48 秒/)
+  assert.equal(output.exitCode, 130)
+  const sent = JSON.stringify(requests[1].messages.find(message => message.role === 'tool'))
+  assert.match(sent, /partial output/)
+  assert.ok(!sent.includes(secret))
+  assert.ok(!JSON.stringify(continuation.result.responseMessages).includes(secret))
+  assert.equal(continuation.result.text, '继续分析')
+  assert.equal(continuation.result.toolMeta[interrupted.id].failed, true)
+  assert.equal(continuation.result.toolMeta[interrupted.id].outcome, 'interrupted')
+  assert.ok(audit.some(line => line.includes('[ai-audit] exec') && line.includes('outcome=interrupted') && line.includes(interrupted.id)))
   console.log('全局助手运行、主机发现、审批目标、历史恢复与终端范围回归通过')
 } finally {
   globalThis.fetch = originalFetch

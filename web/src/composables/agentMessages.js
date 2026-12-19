@@ -18,6 +18,7 @@ export const ToolStatus = {
   RUNNING: 'running',
   AWAITING_APPROVAL: 'awaiting-approval',
   DONE: 'done',
+  INTERRUPTED: 'interrupted',
   ERROR: 'error',
   DENIED: 'denied'
 }
@@ -69,6 +70,16 @@ function findToolPart(messages, toolCallId) {
 function sealReasoning(message) {
   const tail = lastPart(message)
   if (tail?.type === 'reasoning') tail.done = true
+}
+
+function applyToolResult(part, output) {
+  part.output = output
+  if (part.status === ToolStatus.DENIED) return
+  part.status = ToolStatus.DONE
+  if (part.tool !== 'terminal_command' || !output) return
+  if (Number.isFinite(output.durationMs)) part.durationMs = output.durationMs
+  if (output.outcome === 'interrupted') part.status = ToolStatus.INTERRUPTED
+  else if (output.error || (output.outcome && output.outcome !== 'completed_after_interrupt')) part.status = ToolStatus.ERROR
 }
 
 /**
@@ -148,9 +159,13 @@ export function applyEvent(state, event) {
 
     case 'terminal_command_progress': {
       const part = findToolPart(state.messages, event.toolCallId)
-      if (!part) break
-      if (event.toolInfo) part.toolInfo = event.toolInfo
-      if (event.durationMs !== undefined) part.durationMs = event.durationMs
+      if (part?.status !== ToolStatus.RUNNING) break
+      part.requestId = event.requestId
+      if (event.phase && part.terminalPhase !== 'interrupting') part.terminalPhase = event.phase
+      if (Number.isFinite(event.durationMs)) {
+        part.durationMs = event.durationMs
+        part.startedAt ??= Date.now() - event.durationMs
+      }
       if (event.output !== undefined) part.progressOutput = event.output
       part.progressAt = event.capturedAt || Date.now()
       break
@@ -166,8 +181,7 @@ export function applyEvent(state, event) {
         part.status = ToolStatus.ERROR
         part.error = event.error
       } else {
-        part.status = ToolStatus.DONE
-        part.output = normalizeToolOutput(event.output)
+        applyToolResult(part, normalizeToolOutput(event.output))
       }
       break
     }
@@ -483,8 +497,7 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
           target.status = target.status === ToolStatus.DENIED ? ToolStatus.DENIED : ToolStatus.ERROR
           target.error = String(normalized.value)
         } else {
-          target.status = target.status === ToolStatus.DENIED ? ToolStatus.DENIED : ToolStatus.DONE
-          target.output = normalized
+          applyToolResult(target, normalized)
         }
       }
     }
