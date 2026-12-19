@@ -67,6 +67,9 @@ try {
   await input.pressSequentially('@10.0.0.2')
   await options.first().tap()
   assert.equal(await marks.count(), 2)
+  assert.equal(await input.inputValue(), '检查@交接报告@上海生产 ')
+  assert.ok(await input.evaluate(el => el.selectionStart === el.value.length))
+  assert.equal(await marks.nth(1).innerText(), '@上海生产')
   if (process.env.AGENT_SCREENSHOT) {
     await page.locator('.agent_sender').screenshot({ path: process.env.AGENT_SCREENSHOT })
   }
@@ -78,6 +81,9 @@ try {
   assert.deepEqual(first.references.referenceSpans.map(({ start, end }) => first.text.slice(start, end)), ['@交接报告', '@上海生产',])
   await input.focus()
   await input.press('End')
+  await input.press('Backspace')
+  assert.equal(await input.inputValue(), '检查@交接报告@上海生产')
+  assert.equal(await marks.count(), 2)
   await input.press('Backspace')
   await marks.nth(1).waitFor({ state: 'detached' })
   assert.equal(await marks.count(), 1)
@@ -160,7 +166,7 @@ try {
   await input.press('Enter')
   await input.press('Enter')
   const ordered = (await sent()).at(-1)
-  assert.equal(ordered.text, '把@北京测试的配置同步到@上海生产')
+  assert.equal(ordered.text, '把@北京测试 的配置同步到@上海生产')
   assert.deepEqual(ordered.references.mentionedHosts.map(host => host.hostId), ['server-b', 'server-a',])
   assert.deepEqual(ordered.references.referenceSpans.map(({ start, end }) => ordered.text.slice(start, end)), ['@北京测试', '@上海生产',])
   assert.equal(await page.locator('.agent_sender .el-tag').count(), 0)

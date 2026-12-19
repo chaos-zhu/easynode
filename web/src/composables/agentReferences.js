@@ -60,15 +60,19 @@ export function insertReference(text, references, { start, end }, row) {
       end -= old.end - old.start
     }
   }
-  const spans = replaceRange(references, start, end, token.length)
-  const caret = start + token.length
-  spans.push({ type, id, start, end: caret })
+  // 服务器后的空格留在高亮范围外，已有空格时直接移过它。
+  const suffix = text.slice(end)
+  const separator = type === 'host' && !/^\s/.test(suffix) ? ' ' : ''
+  const inserted = token + separator
+  const spans = replaceRange(references, start, end, inserted.length)
+  const caret = start + inserted.length + (type === 'host' && suffix.startsWith(' ') ? 1 : 0)
+  spans.push({ type, id, start, end: start + token.length })
   spans.sort((a, b) => a.start - b.start)
   const next = type === 'skill'
     ? { ...references, skillInvocation: value }
     : { ...references, mentionedHosts: [...(references.mentionedHosts || []), value,] }
   return {
-    text: text.slice(0, start) + token + text.slice(end),
+    text: text.slice(0, start) + inserted + suffix,
     references: collectReferences(next, spans), caret
   }
 }
