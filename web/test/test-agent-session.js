@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events'
 import { readFileSync } from 'node:fs'
 import * as Vue from 'vue'
 import { DEFAULT_PRESET, PRESET_FALLBACK, normalizeMode } from '../src/components/ai-agent/presets.js'
+import { referencePayload } from '../src/composables/agentReferences.js'
 import * as messages from '../src/composables/agentMessages.js'
 
 // 执行 composable 自身，只替换网络、存储和组件生命周期依赖。
@@ -37,6 +38,7 @@ function harness(config = {}) {
   const dependencies = {
     ...Vue,
     ...messages,
+    referencePayload,
     onBeforeUnmount: fn => cleanups.push(fn),
     useStore: () => store,
     generateSocketInstance: () => socket,
@@ -234,3 +236,63 @@ for (const scope of ['ops', 'terminal',]) {
   } finally { h.close() }
 }
 console.log('降级提示按调用及轮次清理，不影响其他提示')
+
+{
+  const h = harness()
+  const skillInvocation = { id: 'custom-1', name: '交接报告', slug: 'report', version: 1 }
+  const mentionedHosts = [{ hostId: 'server', name: '主机', address: '10.0.0.1:22' },]
+  const references = { skillInvocation, mentionedHosts }
+  try {
+    h.socket.receive('agent_event', { type: 'ready', skills: [skillInvocation,] })
+    assert.deepEqual(h.session.options.skills, [skillInvocation,])
+    h.socket.receive('agent_event', { type: 'skills_updated', skills: [] })
+    assert.deepEqual(h.session.options.skills, [])
+    assert.equal(h.store.panelSkillRevision, 1)
+    h.session.send('失效引用', { references })
+    h.socket.receive('agent_event', { type: 'error', message: '引用无效', referencesRejected: true })
+    assert.equal(h.session.state.messages.length, 0)
+    assert.equal(h.session.draft.value, '失效引用')
+    assert.deepEqual(h.session.draftReferences.value, references)
+    h.history.updatedAt = 123
+    h.history.messages = [{ role: 'user', content: '巡检' }, { role: 'assistant', content: '完成' },]
+    h.history.turnMeta = [references,]
+    await h.session.loadSession(h.history.id)
+    const message = h.session.state.messages[0]
+    assert.deepEqual(message.mentionedHosts, mentionedHosts)
+    assert.deepEqual(message.skillInvocation, skillInvocation)
+    const content = messages.messageText(message)
+    assert.equal(content, '@交接报告 @主机 巡检')
+    for (const failure of ['referencesRejected', 'error', 'stopped', 'disconnect',]) {
+      await h.session.editAndResend(message, content)
+      assert.equal(h.session.state.messages.length, 2)
+      assert.equal(h.socket.sent.at(-1).payload.editTurnIndex, 0)
+      assert.equal(h.socket.sent.at(-1).payload.editUpdatedAt, 123)
+      assert.equal(h.socket.sent.at(-1).payload.editTurnCount, 1)
+      assert.deepEqual(h.socket.sent.at(-1).payload.referenceSpans, message.referenceSpans)
+      if (failure !== 'referencesRejected') h.socket.receive('agent_event', { type: 'turn_start' })
+      if (failure === 'disconnect') {
+        h.socket.receive('disconnect')
+        h.socket.receive('connect')
+      } else {
+        h.socket.receive('agent_event', { type: failure === 'stopped' ? 'stopped' : 'error',
+          message: '失败', referencesRejected: failure === 'referencesRejected' })
+      }
+      assert.equal(h.session.state.messages[0].id, message.id)
+      assert.equal(messages.messageText(h.session.state.messages[1]), '完成')
+    }
+    await h.session.editAndResend(message, content)
+    assert.deepEqual(h.socket.sent.at(-1).payload.skillInvocation, referencePayload(references).skillInvocation)
+    assert.deepEqual(h.socket.sent.at(-1).payload.mentionedHostIds, ['server',])
+    h.socket.receive('agent_event', { type: 'turn_start', ...references })
+    h.socket.receive('agent_event', { type: 'finish', finishReason: 'stop' })
+    await h.session.editAndResend(h.session.state.messages[0], '改成普通消息', { references: {} })
+    assert.ok(!Object.hasOwn(h.socket.sent.at(-1).payload, 'skillInvocation'))
+    assert.ok(!Object.hasOwn(h.socket.sent.at(-1).payload, 'mentionedHostIds'))
+    h.session.draftReferences.value = references
+    h.session.resetConversation()
+    assert.deepEqual(h.session.draftReferences.value, {})
+  } finally {
+    h.close()
+  }
+}
+console.log('AI 历史引用还原、重新生成、编辑移除和新会话重置通过')

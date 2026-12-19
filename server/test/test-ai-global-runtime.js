@@ -93,6 +93,151 @@ try {
   assert.equal(chat.events.filter(event => event.type === 'tool_call').length, 0)
   assert.ok(!requests[0].messages[0].content.includes(open.name))
 
+  const { saveSkill, listSkills, resolveSkill, skillEvents } = await import('../app/ai/skills/registry.js')
+  const { getAgentSkills, addAgentSkill, editAgentSkill, removeAgentSkill } = await import('../app/controller/agent-skill.js')
+  const { publicSession, resolveReferences, withReferenceHistory } = await import('../app/ai/references.js')
+  const { loadForModel, truncateForUserEdit } = await import('../app/ai/session-store.js')
+  const catalogs = []
+  skillEvents.on('change', skills => catalogs.push(skills))
+  async function manage(handler, body = {}, id) {
+    let response
+    await handler({
+      request: { body, params: { id }, query: { version: body.version } },
+      res: { success({ data }) { response = data }, fail({ msg }) { throw new Error(msg) } }
+    })
+    return response.skills
+  }
+
+  assert.deepEqual(await manage(getAgentSkills), [])
+  assert.deepEqual(await listSkills(), [])
+  const report = {
+    name: '交接报告', slug: 'REPORT', instruction: '仅汇总本次交接涉及的资源。', scopes: ['ops']
+  }
+  const summary = { name: '整理摘要', instruction: '按主题归纳并生成两条摘要。' }
+  const [reportSkill] = await manage(addAgentSkill, report)
+  const summarySkill = (await manage(addAgentSkill, summary)).find(skill => skill.name === summary.name)
+  assert.equal(reportSkill.slug, 'report')
+  assert.equal(summarySkill.slug, summary.name)
+  assert.equal(reportSkill.version, 1)
+  assert.equal(reportSkill.enabled, true)
+  assert.deepEqual(await listSkills(), catalogs.at(-1))
+  assert.ok(catalogs.flat().every(skill => !skill.instruction && !skill.allowedTools))
+  await assert.rejects(saveSkill({ ...report, slug: 'report' }), /标识已存在/)
+  for (const invalid of [{ instruction: ' ' }, { instruction: 'x'.repeat(16385) }, { scopes: [] },
+    { slug: '@bad' }, { scopes: ['invalid'] }, { allowedTools: [] }, { requiresHost: true }, { hostIds: ['bad'] }]) {
+    await assert.rejects(saveSkill({ ...report, ...invalid }))
+  }
+  const skillInvocation = { skillId: reportSkill.id, version: 1, arguments: {} }
+  await assert.rejects(resolveSkill(skillInvocation, 'terminal'), /无法使用/)
+  const summaryRequest = { skillId: summarySkill.id, version: 1 }
+  const ordinaryTools = chat.events.find(event => event.type === 'turn_start').availableTools
+  const skillOnly = await turn({ sessionId: greeting.id, skillInvocation: summaryRequest }, ['摘要'])
+  assert.deepEqual(skillOnly.events.find(event => event.type === 'turn_start').availableTools, ordinaryTools)
+  assert.ok(requests[0].messages.at(-1).content.includes(summary.instruction))
+  assert.ok(!requests[0].messages[0].content.includes(summary.instruction))
+  for (const invalid of [null, [], { ...skillInvocation, version: 2 }, { ...skillInvocation, skillId: 'missing' },
+    { ...skillInvocation, instruction: 'fake' }, { ...skillInvocation, allowedTools: ['write_file'] },
+    { ...skillInvocation, arguments: { extra: 'x'.repeat(5000) } }]) {
+    await assert.rejects(resolveSkill(invalid, 'ops'), /Skill/)
+  }
+  for (const mentionedHostIds of [[], ['missing'], [disabled._id], [open._id, disabled._id], [23], [null], new Array(51).fill(open._id)]) {
+    await assert.rejects(turn({ sessionId: greeting.id, skillInvocation, mentionedHostIds }, []), /服务器|禁止 AI/)
+    assert.equal(requests.length, 0)
+  }
+  await assert.rejects(turn({ scope: 'terminal', mentionedHostIds: [open._id] }, []), /当前终端/)
+  const { fit, read } = await import('../app/ai/output-store.js')
+  const outputHandle = fit('x'.repeat(10000), { sessionId: greeting.id, hostId: open._id }).handle
+  assert.equal(read(outputHandle, { sessionId: greeting.id, mentionedHostIds: new Set([restricted._id]) }).ok, false)
+  assert.equal(read(outputHandle, { sessionId: greeting.id, mentionedHostIds: new Set([open._id]) }).ok, true)
+  const selected = await createSession({ scope: 'ops' })
+  const userMessage = { role: 'user', content: '重点检查内存' }
+  const request = { sessionId: selected.id, userMessage, skillInvocation, mentionedHostIds: [restricted._id, restricted._id] }
+  const { meta: references } = await resolveReferences(request, 'ops')
+  const inspected = await turn(request, [call('host_status', { hostId: open._id }), '目标超出范围'])
+  const start = inspected.events.find(event => event.type === 'turn_start')
+  assert.deepEqual(start.mentionedHosts, [targetHost])
+  assert.ok(!JSON.stringify(start).includes('instruction'))
+  assert.deepEqual(start.availableTools, ordinaryTools.filter(name => name !== 'host_list'))
+  assert.ok(inspected.events.some(event => event.type === 'tool_denied' && event.reason.includes('引用')))
+  assert.equal(inspected.usedHostIds.size, 0)
+  assert.ok(requests[0].messages.at(-1).content.includes(report.instruction))
+  assert.ok(!requests[0].messages[0].content.includes(summary.instruction))
+  assert.ok(requests[0].messages.at(-1).content.includes(restricted._id))
+  assert.ok(!requests[0].messages.at(-1).content.includes(open._id))
+  await appendTurn(selected.id, { newMessages: [userMessage, ...inspected.result.responseMessages], references })
+  const saved = await getSession(selected.id)
+  assert.deepEqual(saved.messages[0], userMessage)
+  assert.equal(saved.turnMeta[0].skillInvocation.instructionSnapshot, report.instruction)
+  assert.ok(!JSON.stringify(publicSession(saved)).includes('instructionSnapshot'))
+  const forked = await forkSession(selected.id, 0)
+  assert.deepEqual(forked.turnMeta[0].mentionedHosts, [targetHost])
+  assert.ok((await loadForModel(forked.id)).messages[0].content.includes(report.instruction))
+  await turn({ sessionId: selected.id }, ['继续'])
+  assert.ok(!requests[0].messages[0].content.includes(report.instruction))
+  assert.ok(requests[0].tools.some(tool => tool.function.name === 'host_list'))
+  assert.deepEqual((await truncateForUserEdit(forked.id, 0, '修改')).turnMeta, [])
+  const multi = await turn({ sessionId: greeting.id, mentionedHostIds: [open._id, restricted._id] }, ['对比'])
+  assert.deepEqual(multi.events.find(event => event.type === 'turn_start').mentionedHosts.map(h => h.hostId), [open._id, restricted._id])
+  const inline = await createSession({ scope: 'ops' })
+  const content = '把@上海生产的配置同步到@香港-01 @交接报告'
+  const span = (type, id, label) => ({ type, id, start: content.indexOf(label), end: content.indexOf(label) + label.length })
+  const referenceSpans = [
+    span('host', restricted._id, '@上海生产'),
+    span('host', open._id, '@香港-01'),
+    span('skill', reportSkill.id, '@交接报告')
+  ]
+  const inlineRequest = {
+    sessionId: inline.id, userMessage: { role: 'user', content }, skillInvocation,
+    mentionedHostIds: [restricted._id, open._id], referenceSpans
+  }
+  for (const bad of [[], null, [null, ...referenceSpans.slice(1)], [...referenceSpans].reverse(),
+    [{ ...referenceSpans[0], start: -1 }, ...referenceSpans.slice(1)],
+    [{ ...referenceSpans[0], end: 15 }, ...referenceSpans.slice(1)],
+    [{ ...referenceSpans[0], id: open._id }, ...referenceSpans.slice(1)]]) {
+    await assert.rejects(resolveReferences({ ...inlineRequest, referenceSpans: bad }, 'ops'), /引用与消息/)
+  }
+  const inlineTurn = await turn(inlineRequest, ['已记录'])
+  assert.deepEqual(inlineTurn.events.find(e => e.type === 'turn_start').referenceSpans, referenceSpans)
+  const direction = `把@上海生产[hostId=${ restricted._id }]的配置同步到@香港-01[hostId=${ open._id }]`
+  assert.ok(requests[0].messages.at(-1).content.includes(direction))
+  const meta = (await resolveReferences(inlineRequest, 'ops')).meta
+  await appendTurn(inline.id, { newMessages: [inlineRequest.userMessage, ...inlineTurn.result.responseMessages], references: meta })
+  const historical = (await loadForModel(inline.id)).messages[0].content
+  assert.ok(historical.includes(direction))
+  assert.ok(historical.includes('不代表当前任务或授权'))
+  assert.equal((await getSession(inline.id)).messages[0].content, content)
+  const other = { ...meta, skillInvocation: { ...meta.skillInvocation, id: 'other', slug: 'other-report', version: 9 } }
+  delete other.referenceSpans
+  const sameName = withReferenceHistory([userMessage, userMessage], [{ skillInvocation: meta.skillInvocation }, other])
+  for (const [index, skill] of [meta.skillInvocation, other.skillInvocation].entries()) {
+    assert.ok(sameName[index].content.includes(JSON.stringify({
+      skillId: skill.id, name: skill.name, slug: skill.slug, version: skill.version, instruction: report.instruction
+    })))
+  }
+  console.log('引用位置校验、模型中的操作方向、历史原文及同名 Skill 身份通过')
+  await manage(editAgentSkill, { ...summary, enabled: false, version: 1 }, summarySkill.id)
+  assert.equal(catalogs.at(-1).length, 1)
+  await assert.rejects(resolveSkill(summaryRequest, 'ops'), /无法使用/)
+  await assert.rejects(manage(editAgentSkill, { ...summary, version: 1 }, summarySkill.id), /已更新/)
+  const edited = await manage(editAgentSkill, { ...summary, description: '归纳重点', version: 2 }, summarySkill.id)
+  assert.equal(edited.find(skill => skill.id === summarySkill.id).enabled, false)
+  await manage(editAgentSkill, { ...summary, version: 3, enabled: true }, summarySkill.id)
+  await assert.rejects(resolveSkill(summaryRequest, 'ops'), /版本/)
+  const terminalSummary = await turn({
+    sessionId: (await createSession({ scope: 'terminal', hostId: open._id })).id,
+    scope: 'terminal', hostIds: [open._id], terminalHostId: open._id, terminalContext: { output: '' },
+    skillInvocation: { skillId: summarySkill.id, version: 4 }
+  }, ['需要服务名'])
+  assert.deepEqual(terminalSummary.events.find(event => event.type === 'turn_start').availableTools, ['read_output', 'terminal_command'])
+  assert.ok(requests[0].messages.at(-1).content.includes(summary.instruction))
+  await assert.rejects(manage(removeAgentSkill, { version: 2 }, summarySkill.id), /已更新/)
+  await manage(removeAgentSkill, { version: 4 }, summarySkill.id)
+  await manage(removeAgentSkill, { version: 1 }, reportSkill.id)
+  assert.deepEqual(catalogs.at(-1), [])
+  await assert.rejects(resolveSkill(skillInvocation, 'ops'), /无法使用/)
+  assert.ok((await loadForModel(selected.id)).messages[0].content.includes(report.instruction))
+  console.log('Skill 校验、目标限制、工具一致性、历史还原及终端隔离通过')
+
   for (const hostIds of [undefined, [], [open._id], [disabled._id]]) {
     const session = await createSession({ scope: 'ops', hostIds: [disabled._id] })
     const query = call('host_list', { keyword: '生产' })
@@ -136,6 +281,105 @@ try {
   // Exercise real approvals and execution without requiring a release license.
   // Only replace the Plus loading boundary; no SSH commands are executed.
   const { BUILTIN_TOOL_DEFINITIONS } = await import('../app/ai/tools/registry.js')
+  const { executeSkillChange, skillMutations } = await import('../app/ai/skills/management.js')
+  const writes = BUILTIN_TOOL_DEFINITIONS.filter(tool => skillMutations.includes(tool.name))
+  const originals = writes.map(tool => ({ plusPolicy: tool.plusPolicy, execute: tool.execute }))
+  const skillTurn = async (name, input, approve = false, permission = 'assist') => {
+    const { events, usedHostIds } = await turn({
+      sessionId: greeting.id, permission, userMessage: { role: 'user', content: '管理自定义 Skill' }
+    }, [call(name, input), '完成'], approve)
+    assert.equal(usedHostIds.size, 0)
+    return {
+      events,
+      approval: events.find(event => event.type === 'approval_request'),
+      output: events.find(event => event.type === 'tool_result')?.output
+    }
+  }
+  const draft = { name: '交接小结', slug: 'SHIFT', instruction: '按服务区分事项', description: '交接专用' }
+  const unlicensed = await skillTurn('skill_create', draft, true)
+  assert.ok(unlicensed.events.some(event => event.type === 'tool_requires_plus'))
+  assert.ok(!unlicensed.approval)
+  assert.equal(writes.length, 3)
+  assert.ok(writes.every(tool => tool.plusPolicy === 'required' && tool.scopes.join() === 'ops'))
+  const updateSchema = writes.find(tool => tool.name === 'skill_update').inputSchema
+  for (const changes of [{}, { version: 3 }, { instruction: ' ' }, { scopes: [] }, { allowedTools: [] }]) {
+    assert.equal(updateSchema.safeParse({ skillId: 'id', version: 1, changes }).success, false)
+  }
+  try {
+    for (const tool of writes) {
+      tool.plusPolicy = 'free'
+      tool.execute = (ctx, input, options) => executeSkillChange(ctx, tool.name, options.toolCallId)
+    }
+    const changesBefore = catalogs.length
+    const refused = await skillTurn('skill_create', draft)
+    assert.equal(refused.approval.input.enabled, true)
+    assert.equal(refused.approval.input.slug, 'shift')
+    assert.equal(refused.approval.grantable, false)
+    assert.equal(catalogs.length, changesBefore)
+    assert.deepEqual(await manage(getAgentSkills), [])
+
+    const created = await skillTurn('skill_create', draft, true)
+    const { skillId, version } = created.output
+    assert.equal(version, 1)
+    assert.equal(created.output.enabled, true)
+    assert.deepEqual(created.output.scopes, ['ops', 'terminal'])
+    assert.equal(catalogs.at(-1)[0].id, skillId)
+    assert.equal(catalogs.at(-1)[0].instruction, undefined)
+    const listing = await skillTurn('skill_list', { keyword: '@SHIFT' })
+    assert.deepEqual(listing.output, { total: 1, skills: [created.output] })
+    assert.equal(listing.output.skills[0].instruction, undefined)
+    assert.equal(listing.approval, undefined)
+    const duplicate = (await manage(addAgentSkill, { ...draft, slug: 'other' })).find(item => item.slug === 'other')
+    const selectedSkill = await turn({
+      sessionId: greeting.id, skillInvocation: { skillId, version }, userMessage: { role: 'user', content: '查看这个 Skill' }
+    }, [call('skill_get', { skillId }), '完成'])
+    const modelInput = requests[0].messages.at(-1).content
+    assert.ok(modelInput.includes(skillId) && modelInput.includes('shift') && !modelInput.includes(duplicate.id))
+    assert.equal(selectedSkill.events.find(event => event.type === 'tool_result').output.slug, 'shift')
+    await manage(removeAgentSkill, { version: duplicate.version }, duplicate.id)
+    const changed = await skillTurn('skill_update', { skillId, version, changes: { enabled: false } }, true)
+    assert.deepEqual(changed.approval.input.changes, { enabled: false })
+    assert.equal(changed.approval.input.instruction, undefined)
+    assert.equal(changed.output.version, 2)
+    assert.equal(changed.output.enabled, false)
+    assert.deepEqual(catalogs.at(-1), [])
+    assert.equal((await skillTurn('skill_list', { enabled: true })).output.total, 0)
+    assert.equal((await skillTurn('skill_list', { enabled: false, keyword: '专用' })).output.total, 1)
+    const detail = await skillTurn('skill_get', { skillId })
+    assert.equal(detail.output.instruction, draft.instruction)
+    assert.equal(detail.output.description, draft.description)
+    const staleDelete = await skillTurn('skill_delete', { skillId, version }, true)
+    assert.ok(staleDelete.events.some(event => event.type === 'tool_denied' && event.reason.includes('已更新')))
+    assert.ok(!staleDelete.approval)
+    const edit = await skillTurn('skill_update', {
+      skillId, version: 2, changes: { instruction: '按主题整理', scopes: ['terminal'] }
+    }, false, 'authorized')
+    assert.equal(edit.approval, undefined)
+    assert.equal(edit.output.enabled, false)
+    assert.deepEqual(edit.output.scopes, ['terminal'])
+    assert.equal((await manage(getAgentSkills))[0].instruction, '按主题整理')
+    const deniedDelete = await skillTurn('skill_delete', { skillId, version: 3 }, false, 'authorized')
+    assert.deepEqual(deniedDelete.approval.targets, ['交接小结 (@shift)'])
+    assert.equal(deniedDelete.approval.risk.level, 'high')
+    assert.equal((await manage(getAgentSkills)).length, 1)
+    // 审批等待期间设置页保存另一版本，已批准的旧操作也不得覆盖或删除新版本。
+    const { prepareSkillChange } = await import('../app/ai/skills/management.js')
+    const deletion = await prepareSkillChange('skill_delete', { skillId, version: 3 })
+    await manage(editAgentSkill, { ...draft, version: 3, enabled: true }, skillId)
+    const ctx = { scope: 'ops', authorizedSkillChanges: new Map([['once', deletion]]) }
+    await assert.rejects(executeSkillChange(ctx, 'skill_delete', 'once'), /已更新/)
+    await assert.rejects(executeSkillChange(ctx, 'skill_delete', 'once'), /授权/)
+    const approvedDelete = await skillTurn('skill_delete', { skillId, version: 4 }, true)
+    assert.equal(approvedDelete.output.deleted, true)
+    assert.deepEqual(await manage(getAgentSkills), [])
+    assert.deepEqual(catalogs.at(-1), [])
+    assert.ok(audit.some(line => line.includes('tool=skill_delete') && line.includes(skillId)))
+    assert.ok(!audit.some(line => line.includes(draft.instruction)))
+    console.log('全局助手 Skill 增删改查、启停、审批、版本冲突及目录同步通过')
+  } finally {
+    writes.forEach((tool, index) => Object.assign(tool, originals[index]))
+  }
+
   const { executeAuthorizedPanelBatch } = await import('../app/services/panel-batch.js')
   const definition = BUILTIN_TOOL_DEFINITIONS.find(tool => tool.name === 'script_batch_update')
   const originalDefinition = { plusPolicy: definition.plusPolicy, execute: definition.execute }
@@ -318,6 +562,10 @@ try {
       assert.equal(external.events.some(event => event.type === 'approval_request'), permission !== 'full_access')
       if (permission === 'full_access') assert.equal(external.events.find(event => event.type === 'tool_result').output.executed, 'mcp')
     }
+    const [custom] = await manage(addAgentSkill, report)
+    const withSkill = await fullTurn(call(mcp.name, {}), { skillInvocation: { skillId: custom.id, version: custom.version } })
+    assert.equal(withSkill.events.find(event => event.type === 'tool_result').output.executed, 'mcp')
+    await manage(removeAgentSkill, { version: custom.version }, custom.id)
     const read = await fullTurn(call('read_file', { hostId: open._id, path: '/etc/shadow' }))
     noApproval(read)
     assert.equal(read.events.find(event => event.type === 'tool_result').output.content, fileContent.toString())

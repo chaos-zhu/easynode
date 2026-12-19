@@ -5,17 +5,15 @@
   >
     <div v-if="message.role === 'user'" class="user_message">
       <div v-if="editing" class="message_edit_container">
-        <el-input
+        <AgentSender
           ref="editInputRef"
-          v-model="editingText"
-          class="message_edit_input"
-          type="textarea"
-          :autosize="{ minRows: 3, maxRows: 10 }"
-          placeholder="编辑消息内容"
-          resize="none"
-          @keydown.esc.stop="emit('cancel-edit')"
-          @keyup.enter.ctrl="confirmEdit"
-          @keyup.enter.meta="confirmEdit"
+          v-model:value="editingText"
+          v-model:references="editingReferences"
+          :skills="skills"
+          :scope="scope"
+          editing
+          @cancel="emit('cancel-edit')"
+          @submit="confirmEdit"
         />
         <div class="edit_actions">
           <span class="edit_shortcut">Ctrl / ⌘ + Enter 发送</span>
@@ -31,7 +29,8 @@
               type="primary"
               size="small"
               round
-              @click="confirmEdit"
+              :disabled="!editInputRef?.canSubmit"
+              @click="editInputRef.submit()"
             >
               发送
             </el-button>
@@ -40,7 +39,9 @@
       </div>
 
       <div v-else class="user_content">
-        <div class="user_bubble" :class="{ 'is_dark': isDark }">{{ userText }}</div>
+        <div class="user_bubble" :class="{ 'is_dark': isDark }">
+          <span><ReferenceText :text="userText" :references="message" /></span>
+        </div>
         <div class="user_actions">
           <time v-if="formattedTime" class="message_time" :datetime="messageDateTime">
             {{ formattedTime }}
@@ -159,12 +160,16 @@ import {
   CopyDocument, EditPen, InfoFilled, Loading, RefreshRight, Share
 } from '@element-plus/icons-vue'
 import clipboard from '@/utils/clipboard'
+import AgentSender from './agent-sender.vue'
+import ReferenceText from './reference-text.vue'
 import ReasoningBlock from './reasoning-block.vue'
 import ToolCallCard from './tool-call-card.vue'
 
 const { proxy: { $store } } = getCurrentInstance()
 
 const props = defineProps({
+  scope: { type: String, default: 'ops' },
+  skills: { type: Array, default: () => [] },
   message: {
     type: Object,
     required: true
@@ -200,6 +205,7 @@ const emit = defineEmits(['start-edit', 'cancel-edit', 'confirm-edit', 'regenera
 // Drawer 被 teleport 到 body 后，仍以 html.dark 作为兜底主题来源。
 const isDark = computed(() => $store.isDark || document.documentElement.classList.contains('dark'))
 const editingText = ref('')
+const editingReferences = ref({})
 const editInputRef = ref(null)
 
 const hasPendingTool = computed(() => props.message.parts.some(part =>
@@ -240,6 +246,8 @@ const isEmpty = computed(() => props.message.parts.length === 0 && props.running
 watch(() => props.editing, (editing) => {
   if (!editing) return
   editingText.value = userText.value
+  const { skillInvocation, mentionedHosts, referenceSpans } = props.message
+  editingReferences.value = { skillInvocation, mentionedHosts, referenceSpans }
   nextTick(() => editInputRef.value?.focus())
 })
 
@@ -247,8 +255,8 @@ watch(() => props.editable, (editable) => {
   if (!editable && props.editing) emit('cancel-edit')
 })
 
-function confirmEdit() {
-  emit('confirm-edit', props.message, editingText.value.trim())
+function confirmEdit(content, references) {
+  emit('confirm-edit', props.message, content, references)
 }
 
 function copyMessage() {

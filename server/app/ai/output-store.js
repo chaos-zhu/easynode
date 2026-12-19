@@ -83,6 +83,10 @@ export function read(handle, options = {}) {
     return { ok: false, error: '该输出不属于当前会话，请重新执行命令获取' }
   }
 
+  if (options.mentionedHostIds && !options.mentionedHostIds.has(entry.meta.hostId)) {
+    return { ok: false, error: '该输出不属于本轮引用的服务器' }
+  }
+
   const { content } = entry
 
   if (options.pattern) {

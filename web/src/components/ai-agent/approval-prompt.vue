@@ -83,7 +83,7 @@
         <el-button
           link
           class="copy_btn"
-          title="复制命令"
+          title="复制操作详情"
           @click="copyDetail"
         >
           <el-icon><CopyDocument /></el-icon>
@@ -213,6 +213,18 @@ const readPreview = computed(() => (
 
 const detail = computed(() => {
   const input = props.item.input || {}
+  if (props.item.tool === 'skill_delete') return ''
+  if (props.item.tool === 'skill_create' || props.item.tool === 'skill_update') {
+    const fields = input.changes || input
+    const lines = []
+    if (fields.name) lines.push(`名称  ${ fields.name }`)
+    if (fields.slug) lines.push(`引用标识  @${ fields.slug }`)
+    if (fields.description !== undefined) lines.push(`描述  ${ fields.description || '（空）' }`)
+    if (fields.scopes) lines.push(`适用助手  ${ fields.scopes.map(scope => scope === 'ops' ? '全局助手' : '终端助手').join('、') }`)
+    if (fields.enabled !== undefined) lines.push(`状态  ${ fields.enabled ? '启用' : '停用' }`)
+    if (fields.instruction) lines.push(`任务指令\n${ fields.instruction }`)
+    return lines.join('\n')
+  }
   if (input.scriptName && input.command) return `${ input.scriptName }\n\n${ input.command }`
   if (input.command) return input.command
   if (input.path) return input.path

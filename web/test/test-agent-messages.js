@@ -528,6 +528,35 @@ console.log('\n========== 两条来路一致性 ==========')
   expect('历史合成错误不覆盖完成状态', withError[0].parts[0].status, ToolStatus.DONE)
 }
 
+for (const [tool, output, failed, status,] of [
+  ['skill_get', { error: 'Skill 已更新或删除' }, true, ToolStatus.ERROR,],
+  ['skill_delete', { error: '版本冲突' }, false, ToolStatus.ERROR,],
+  ['skill_update', { code: 'stale' }, true, ToolStatus.ERROR,],
+  ['skill_list', { skills: [] }, false, ToolStatus.DONE,],
+  ['mcp_example', { error: '业务数据' }, false, ToolStatus.DONE,],
+  ['mcp_example', { error: '服务不可用' }, true, ToolStatus.ERROR,],
+  ['terminal_command', { outcome: 'interrupted' }, true, ToolStatus.INTERRUPTED,],
+  ['terminal_command', { outcome: 'completed_after_interrupt' }, true, ToolStatus.DONE,],
+]) {
+  const live = newState()
+  feed(live, [
+    { type: 'turn_start' },
+    { type: 'tool_call', toolCallId: 't', tool, input: {} },
+    { type: 'tool_progress', toolCallId: 't', phase: failed ? 'error' : 'done' },
+    { type: 'tool_result', toolCallId: 't', output },
+  ])
+  const restored = fromModelMessages([
+    { role: 'assistant', content: [{ type: 'tool-call', toolCallId: 't', toolName: tool, input: {} },] },
+    { role: 'tool', content: [{ type: 'tool-result', toolCallId: 't', output: { type: 'json', value: output } },] },
+  ], { t: { failed } })
+  expect(tool + ' 实时状态', live.messages[0].parts[0].status, status)
+  expect(tool + ' 历史状态', restored[0].parts[0].status, status)
+  if (output.error && status === ToolStatus.ERROR) {
+    expect(tool + ' 实时原因', live.messages[0].parts[0].error, output.error)
+    expect(tool + ' 历史原因', restored[0].parts[0].error, output.error)
+  }
+}
+
 console.log('\n==================================')
 if (failed === 0) {
   console.log(`✅ 全部通过 (${ passed } 项)`)

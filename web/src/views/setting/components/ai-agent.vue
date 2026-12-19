@@ -138,6 +138,13 @@
         </section>
       </el-tab-pane>
 
+      <el-tab-pane name="skills" lazy>
+        <template #label>
+          <span class="tab_label"><el-icon><MagicStick /></el-icon>Skills</span>
+        </template>
+        <AgentSkills />
+      </el-tab-pane>
+
       <el-tab-pane name="mcp" lazy>
         <template #label>
           <span class="tab_label"><el-icon><Connection /></el-icon>外部 MCP</span>
@@ -217,7 +224,8 @@
 <script setup>
 import { normalizeMode } from '@/components/ai-agent/presets'
 import { computed, getCurrentInstance, onMounted, ref, watch } from 'vue'
-import { Connection, Cpu, Lock } from '@element-plus/icons-vue'
+import { Connection, Cpu, Lock, MagicStick } from '@element-plus/icons-vue'
+import AgentSkills from './agent-skills.vue'
 import AgentMcp from './agent-mcp.vue'
 
 const { proxy: { $api, $message, $store } } = getCurrentInstance()
@@ -247,7 +255,7 @@ const DEFAULT_HOST_POLICY = {
 
 const DEFAULT_CONTEXT_LIMIT = 64 * 1024
 const DEFAULT_MAX_STEPS = 25
-const SETTING_SECTIONS = new Set(['provider', 'mcp', 'hosts',])
+const SETTING_SECTIONS = new Set(['provider', 'skills', 'mcp', 'hosts',])
 const savedSection = localStorage.getItem('aiAgentSettingsSection')
 
 const activeSection = ref(SETTING_SECTIONS.has(savedSection) ? savedSection : 'provider')

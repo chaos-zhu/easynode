@@ -192,18 +192,23 @@ export default {
   forkAgentSession(id, { turnIndex, messageIndex }) {
     return axios({ url: `/agent-sessions/${ id }/fork`, method: 'post', data: { turnIndex, messageIndex } })
   },
-  editAgentSessionMessage(id, { turnIndex, content }) {
-    return axios({
-      url: `/agent-sessions/${ id }/messages/${ turnIndex }`,
-      method: 'put',
-      data: { content }
-    })
-  },
   removeAgentSession(id) {
     return axios({ url: `/agent-sessions/${ id }`, method: 'delete' })
   },
   clearAgentSessions(params) {
     return axios({ url: '/agent-sessions', method: 'delete', params })
+  },
+  getAgentSkills() {
+    return axios({ url: '/agent/skills', method: 'get' })
+  },
+  addAgentSkill(data) {
+    return axios({ url: '/agent/skills', method: 'post', data })
+  },
+  updateAgentSkill(id, data) {
+    return axios({ url: `/agent/skills/${ id }`, method: 'put', data })
+  },
+  deleteAgentSkill(id, version) {
+    return axios({ url: `/agent/skills/${ id }`, method: 'delete', params: { version } })
   },
   getAgentMcpServers() {
     return axios({ url: '/agent/mcp-servers', method: 'get' })

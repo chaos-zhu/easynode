@@ -1,16 +1,26 @@
 <template>
-  <div class="chat_sender" :class="{ 'is_dark': isDark }">
-    <el-input
-      ref="inputRef"
-      v-model="innerValue"
-      type="textarea"
-      class="chat_sender_input"
-      :autosize="{ minRows: 1, maxRows: 6 }"
-      resize="none"
-      :placeholder="placeholder"
-      @keydown="handleKeydown"
-    />
-    <div class="chat_sender_actions">
+  <div class="chat_sender" :class="{ 'is_dark': isDark, editing }">
+    <div class="chat_sender_input" @scroll.capture="syncScroll">
+      <el-input
+        ref="inputRef"
+        v-model="innerValue"
+        type="textarea"
+        :class="{ message_edit_input: editing }"
+        :autosize="editing ? { minRows: 3, maxRows: 10 } : { minRows: 1, maxRows: 6 }"
+        resize="none"
+        :placeholder="placeholder"
+        @keydown="handleKeydown"
+      />
+      <div
+        v-if="$slots.highlight"
+        ref="mirror"
+        aria-hidden="true"
+        class="input_highlight"
+      >
+        <slot name="highlight" />
+      </div>
+    </div>
+    <div v-if="!editing" class="chat_sender_actions">
       <el-button
         v-if="loading"
         class="action_btn"
@@ -36,7 +46,7 @@
 </template>
 
 <script setup>
-import { ref, computed, getCurrentInstance } from 'vue'
+import { ref, computed, getCurrentInstance, onMounted, onBeforeUnmount, watch } from 'vue'
 import { Top, VideoPause } from '@element-plus/icons-vue'
 
 const { proxy: { $store } } = getCurrentInstance()
@@ -46,6 +56,8 @@ const props = defineProps({
     type: String,
     default: ''
   },
+  editing: Boolean,
+  canSubmit: { type: Boolean, default: undefined },
   loading: {
     type: Boolean,
     default: false
@@ -59,6 +71,37 @@ const props = defineProps({
 const emit = defineEmits(['update:value', 'submit', 'cancel',])
 
 const inputRef = ref(null)
+// 只把高亮背景画到透明镜像中，文本、光标、选区和输入法仍由原生 textarea 处理。
+const mirror = ref(null)
+let observer
+function syncScroll() {
+  const el = inputRef.value?.textarea
+  if (!el || !mirror.value) return
+  mirror.value.scrollTop = el.scrollTop
+  mirror.value.scrollLeft = el.scrollLeft
+}
+function syncLayout() {
+  const el = inputRef.value?.textarea
+  if (!el || !mirror.value) return
+  const style = getComputedStyle(el)
+  const layer = mirror.value.style
+  for (const key of ['font', 'lineHeight', 'letterSpacing', 'wordSpacing', 'padding', 'whiteSpace',
+    'overflowWrap', 'wordBreak', 'tabSize', 'textAlign', 'direction',]) {
+    layer[key] = style[key]
+  }
+  layer.width = el.clientWidth + 'px'
+  layer.height = el.clientHeight + 'px'
+  syncScroll()
+}
+onMounted(() => {
+  if (!mirror.value) return
+  observer = new ResizeObserver(syncLayout)
+  observer.observe(inputRef.value.textarea)
+  syncLayout()
+})
+watch(() => props.value, syncScroll, { flush: 'post' })
+onBeforeUnmount(() => observer?.disconnect())
+
 const isDark = computed(() => $store.isDark)
 
 const innerValue = computed({
@@ -66,7 +109,7 @@ const innerValue = computed({
   set: (val) => emit('update:value', val)
 })
 
-const canSubmit = computed(() => Boolean(props.value.trim()))
+const canSubmit = computed(() => props.canSubmit ?? Boolean(props.value.trim()))
 
 const handleSubmit = () => {
   if (!canSubmit.value || props.loading) return
@@ -77,7 +120,7 @@ const handleCancel = () => emit('cancel')
 
 // Enter 发送，Shift/Ctrl/Meta + Enter 换行；输入法组合期间不拦截
 const handleKeydown = (event) => {
-  if (event.key !== 'Enter') return
+  if (props.editing || event.key !== 'Enter') return
   if (event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey) return
   event.preventDefault()
   handleSubmit()
@@ -117,8 +160,27 @@ defineExpose({ focus, refreshLayout })
     background-color: transparent;
   }
 
+  &.editing {
+    padding: 0;
+    border: none;
+    background: transparent;
+  }
+
   .chat_sender_input {
+    position: relative;
+    min-width: 0;
     flex: 1;
+    .input_highlight {
+      position: absolute;
+      top: 0;
+      left: 0;
+      box-sizing: border-box;
+      pointer-events: none;
+      user-select: none;
+      overflow: hidden;
+      color: transparent;
+      &::after { content: '\200b'; }
+    }
 
     :deep(.el-textarea__inner) {
       padding: 4px 0;
@@ -127,6 +189,8 @@ defineExpose({ focus, refreshLayout })
       box-shadow: none;
       background-color: transparent;
       line-height: 22px;
+      scrollbar-width: none;
+      &::-webkit-scrollbar { display: none; }
     }
   }
 

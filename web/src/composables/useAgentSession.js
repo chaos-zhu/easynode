@@ -13,9 +13,12 @@ import {
   applyApprovalResponse,
   applyEvent,
   createUserMessage,
+  findUserTurnIndex,
+  messageText,
   fromModelMessages,
   emptyUsage
 } from './agentMessages'
+import { referencePayload } from './agentReferences'
 import { DEFAULT_PRESET, PRESET_FALLBACK, normalizeMode } from '@/components/ai-agent/presets'
 
 export function useAgentSession(config = {}) {
@@ -54,6 +57,7 @@ export function useAgentSession(config = {}) {
     defaultModel: '',
     defaultPreset: DEFAULT_PRESET,
     tools: [],
+    skills: [],
     plusAvailable: false
   })
 
@@ -65,6 +69,10 @@ export function useAgentSession(config = {}) {
     terminalPermission: normalizeMode(savedTerminalPermission)
   })
 
+  let updatedAt
+  let pendingEdit
+  const draft = ref('')
+  const draftReferences = ref({})
   const sessions = ref([])
   const historyNotice = ref('')
   let policyNotice = null
@@ -113,6 +121,15 @@ export function useAgentSession(config = {}) {
   let plusRequiredRemainingMs = 0
 
   const canSend = computed(() => connected.value && !state.running && !state.stopping)
+
+  const displayedTools = computed(() => state.running
+    ? options.tools.filter(tool => state.availableTools.includes(tool.name))
+    : options.tools)
+  const selectedHostCount = computed(() => {
+    if (scope === 'terminal') return 1
+    const current = state.running ? state.messages.findLast(message => message.role === 'user') : draftReferences.value
+    return current?.mentionedHosts?.length || 0
+  })
 
   function applyModels(models, defaultModel = '') {
     options.models = Array.isArray(models) ? [...models,] : []
@@ -169,6 +186,10 @@ export function useAgentSession(config = {}) {
   }
 
   function resetConversation() {
+    pendingEdit = null
+    updatedAt = undefined
+    draft.value = ''
+    draftReferences.value = {}
     state.sessionId = ''
     state.title = ''
     state.messages.splice(0)
@@ -188,12 +209,53 @@ export function useAgentSession(config = {}) {
     policyNotice = null
   }
 
+  function rollbackEdit() {
+    if (!pendingEdit) return
+    if (pendingEdit.original) {
+      state.messages.splice(pendingEdit.messageIndex, Infinity, ...pendingEdit.original)
+    }
+    state.pendingApprovals.splice(0)
+    state.turnUsage = emptyUsage()
+    pendingEdit = null
+  }
+
   function handleEvent(event) {
+    if (event.interruptedSessionId) {
+      historyNotice.value = '原会话已保留，工具操作记录已另存为“已中断”分支'
+      refreshSessions()
+    }
+    const editing = Boolean(pendingEdit)
+    if (pendingEdit) {
+      if (event.type === 'turn_start') {
+        pendingEdit.original = state.messages.splice(pendingEdit.messageIndex, Infinity, pendingEdit.message)
+      } else if (event.type === 'finish') {
+        // 服务端仅在编辑已提交后发送 finish。
+        pendingEdit = null
+      } else if (['error', 'aborted', 'stopped',].includes(event.type)) {
+        rollbackEdit()
+      }
+    }
     if (['turn_start', 'finish', 'aborted', 'stopped', 'error',].includes(event.type)
       || (event.type === 'tool_result' && event.toolCallId && event.toolCallId === policyNotice?.toolCallId)) {
       clearPolicyNotice()
     }
     switch (event.type) {
+      case 'error': {
+        const last = state.messages.at(-1)
+        if (!editing && event.referencesRejected && last?.role === 'user') {
+          // 服务端在建会话前拒绝引用，本地也撤回尚未落盘的用户气泡。
+          state.messages.pop()
+          if (!draft.value && !draftReferences.value.skillInvocation && !draftReferences.value.mentionedHosts?.length) {
+            draft.value = messageText(last)
+            draftReferences.value = {
+              skillInvocation: last.skillInvocation, mentionedHosts: last.mentionedHosts,
+              ...(last.referenceSpans && { referenceSpans: last.referenceSpans })
+            }
+          }
+        }
+        applyEvent(state, event)
+        return
+      }
       case 'panel_data_changed':
         schedulePanelRefresh(event.domains)
         return
@@ -203,10 +265,16 @@ export function useAgentSession(config = {}) {
         policyNotice = { toolCallId: event.toolCallId, text: historyNotice.value }
         return
       }
+      case 'skills_updated':
+        if (scope === 'ops') store.panelSkillRevision = (store.panelSkillRevision || 0) + 1
+        options.skills = Array.isArray(event.skills) ? event.skills : []
+        return
+
       case 'ready':
         applyModels(event.models, event.defaultModel)
         options.presets = (event.presets || []).filter(preset => PRESET_FALLBACK.some(item => item.key === preset.key))
         options.defaultPreset = normalizeMode(event.defaultPreset)
+        options.skills = Array.isArray(event.skills) ? event.skills : []
         options.tools = Array.isArray(event.tools) ? event.tools : []
         options.plusAvailable = Boolean(event.plusAvailable)
         return
@@ -226,6 +294,8 @@ export function useAgentSession(config = {}) {
         return
 
       case 'session_saved':
+        if (event.session.id !== state.sessionId) return
+        updatedAt = event.session.updatedAt
         state.title = event.session.title
         // 库里的累计量是权威值，本轮增量已并入其中，就地清零避免重复计
         if (event.session.usage) {
@@ -296,6 +366,7 @@ export function useAgentSession(config = {}) {
     })
     instance.on('disconnect', () => {
       connected.value = false
+      rollbackEdit()
       clearPolicyNotice()
       // 后端在 socket 断开时会中止本轮并清掉挂起的审批，前端必须同步收尾：
       // 只把 running 置 false 的话，进行中和等待确认的卡片会永远转圈
@@ -326,7 +397,12 @@ export function useAgentSession(config = {}) {
     if (!content || !canSend.value) return
 
     clearPolicyNotice()
-    state.messages.push(createUserMessage(content))
+    const { skillInvocation, mentionedHosts, referenceSpans } = extra.references || {}
+    const references = { skillInvocation, mentionedHosts: scope === 'ops' ? mentionedHosts : undefined, referenceSpans }
+    state.availableTools = []
+    const message = { ...createUserMessage(content), ...references }
+    if (extra.edit) pendingEdit = { ...extra.edit, message }
+    else state.messages.push(message)
     state.aborted = false
     state.error = null
     state.terminalCancelWarning = ''
@@ -335,6 +411,12 @@ export function useAgentSession(config = {}) {
     socket.value.emit('ws_agent_run', {
       sessionId: state.sessionId || undefined,
       input: content,
+      ...(extra.edit && {
+        editTurnIndex: extra.edit.turnIndex,
+        editUpdatedAt: updatedAt,
+        editTurnCount: state.messages.filter(item => item.role === 'user').length
+      }),
+      ...referencePayload(references),
       modelId: settings.modelId,
       permission: settings.preset,
       ...(scope === 'terminal' ? { hostIds: [terminalHostId,] } : {}),
@@ -343,6 +425,17 @@ export function useAgentSession(config = {}) {
       terminalPermission: scope === 'terminal' ? settings.terminalPermission : undefined,
       terminalContext: scope === 'terminal' ? extra.terminalContext : undefined
     })
+  }
+
+  async function editAndResend(message, content, extra = {}) {
+    if (!canSend.value) throw new Error('当前无法发送消息，请检查连接和任务状态')
+    if (!state.sessionId) throw new Error('当前消息尚未保存，请稍后再试')
+    const messageIndex = state.messages.findIndex(item => item.id === message.id)
+    const turnIndex = findUserTurnIndex(state.messages, message.id)
+    if (messageIndex === -1 || turnIndex === -1) throw new Error('未找到要编辑的消息')
+
+    if (!content?.trim()) throw new Error('消息内容不能为空')
+    send(content, { ...extra, references: extra.references || message, edit: { messageIndex, turnIndex } })
   }
 
   async function handleTerminalCommand(event) {
@@ -464,7 +557,7 @@ export function useAgentSession(config = {}) {
   async function loadSession(id) {
     if (state.running) return
     const { data } = await $api.getAgentSessionDetail(id)
-    applySession(data)
+    if (!state.running) applySession(data)
   }
 
   function applySession(data) {
@@ -473,6 +566,7 @@ export function useAgentSession(config = {}) {
     }
     resetConversation()
     state.sessionId = data.id
+    updatedAt = data.updatedAt
     state.title = data.title
     state.messages.push(...fromModelMessages(data.messages, data.toolMeta, data.turnMeta))
     state.usage = { ...emptyUsage(), ...(data.usage || {}) }
@@ -485,7 +579,7 @@ export function useAgentSession(config = {}) {
     if (state.running) throw new Error('当前任务仍在执行')
     if (!state.sessionId) throw new Error('当前消息尚未保存，请稍后再试')
     const { data } = await $api.forkAgentSession(state.sessionId, { turnIndex, messageIndex })
-    applySession(data)
+    if (!state.running) applySession(data)
     await refreshSessions()
     return data
   }
@@ -506,9 +600,12 @@ export function useAgentSession(config = {}) {
   }
 
   async function renameSession(id, title) {
-    await $api.updateAgentSession(id, { title })
+    const { data } = await $api.updateAgentSession(id, { title })
+    if (state.sessionId === id) {
+      state.title = title
+      updatedAt = data.updatedAt
+    }
     await refreshSessions()
-    if (state.sessionId === id) state.title = title
   }
 
   function setModel(modelId) {
@@ -538,6 +635,11 @@ export function useAgentSession(config = {}) {
     socket,
     connected,
     connectError,
+    draft,
+    draftReferences,
+    displayedTools,
+    selectedHostCount,
+    editAndResend,
     state,
     options,
     settings,

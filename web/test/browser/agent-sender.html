@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<div id="app" style="width:320px;margin-top:300px"></div>
+<script type="module">
+  import { createApp, h, reactive } from 'vue'
+  import ElementPlus from 'element-plus'
+  import 'element-plus/dist/index.css'
+  import 'element-plus/theme-chalk/dark/css-vars.css'
+  import ApprovalPrompt from '../../src/components/ai-agent/approval-prompt.vue'
+  import AgentSkills from '../../src/views/setting/components/agent-skills.vue'
+  import AgentSender from '../../src/components/ai-agent/agent-sender.vue'
+
+  const state = window.fixture = reactive({
+    value: '', references: {}, scope: 'ops', editing: false, loading: false, sent: []
+  })
+  const skills = reactive([])
+  const settings = () => ({ data: { skills: [...skills] } })
+  const api = {
+    getAgentSkills: settings,
+    addAgentSkill(data) {
+      skills.push({ ...data, id: String(skills.length + 1), version: 1 })
+      return settings()
+    },
+    updateAgentSkill(id, data) {
+      skills.splice(skills.findIndex(s => s.id === id), 1, { ...data, id, version: data.version + 1 })
+      return settings()
+    },
+    deleteAgentSkill(id) {
+      skills.splice(skills.findIndex(s => s.id === id), 1)
+      return settings()
+    }
+  }
+  const app = createApp({
+    render: () => [h(AgentSender, {
+      value: state.value, references: state.references, scope: state.scope, editing: state.editing,
+      loading: state.loading, skills: skills.filter(item => item.enabled),
+      'onUpdate:value': value => { state.value = value },
+      'onUpdate:references': value => { state.references = value },
+      onSubmit: (text, references) => state.sent.push({ text, references })
+    }), h(AgentSkills), state.approval && h(ApprovalPrompt, { item: state.approval })]
+  })
+  app.config.globalProperties.$api = api
+  const store = app.config.globalProperties.$store = reactive({
+    panelSkillRevision: 0,
+    hostList: [
+      { id: 'offline', name: '禁用', host: '10.0.0.1', aiPolicy: { enabled: false } },
+      { id: 'server-a', name: '上海生产', host: '10.0.0.2', group: 'cn' }
+    ],
+    groupList: [{ id: 'cn', name: '华东' }]
+  })
+  state.addHost = () => store.hostList.push({ id: 'server-b', name: '北京测试', host: '10.0.0.3' })
+  state.changeSkill = description => {
+    const skill = skills.find(item => item.slug === 'report')
+    api.updateAgentSkill(skill.id, { ...skill, description })
+    store.panelSkillRevision++
+  }
+  app.use(ElementPlus).mount('#app')
+</script>

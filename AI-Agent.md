@@ -11,7 +11,7 @@ AI Agent 不是由浏览器直接拼接历史并调用模型，而是采用“�
 - 会话历史以服务端数据库为准，前端每轮只提交本次输入。
 - REST 负责会话 CRUD，WebSocket 负责实时运行、审批和中断。
 - 模型看到当前作用域和主机选择允许的完整工具集；执行模式与 Plus 权限在每次调用时决定自动执行、审批或拒绝。
-- 主机必须由用户在本轮请求中显式选择，空集合表示纯聊天模式。
+- 全局助手按任务需要发现主机。用户用 `@` 引用服务器后，本轮主机操作只允许使用这些目标。终端助手始终绑定当前终端。
 - 会话权限与主机策略取交集，且每次工具调用都重新校验。
 - 命令执行前依次经过访问控制、风险识别和人工审批。
 - 普通运维 Agent 使用独立 SSH exec/SFTP 通道，终端 AI 使用当前 Web 终端 PTY。
@@ -130,9 +130,10 @@ flowchart TB
 
 ### 4.1 运维助手 `scope=ops`
 
-- 可以选择零到多台主机。
-- 未选择主机时不注册任何主机工具，退化为纯聊天。
-- 选择主机后向模型开放运维工具集；执行模式不删减工具，具体调用按目标主机策略重新判定。
+- 普通对话无需预选主机。需要定位目标时，模型可按任务需要使用 `host_list`。
+- 输入 `@` 可以按名称、地址、分组搜索并引用服务器。选中后按正文顺序提交 `mentionedHostIds` 和对应的 `referenceSpans`，每轮最多 50 台，按 ID 去重。
+- 服务端解析名称和地址，拒绝已删除或禁用 AI 的目标。引用生效时不开放 `host_list`，主机访问与输出回读检查本轮目标范围，各项操作仍需通过主机策略校验。
+- 全局助手忽略旧版 `hostIds`。历史引用仅供理解上下文，下一轮不会自动绑定主机。
 - 命令通过服务端独立 SSH exec channel 执行。
 - 文件操作通过服务端 SFTP 执行。
 
@@ -140,10 +141,26 @@ flowchart TB
 
 - 必须绑定且只能绑定一台主机。
 - 历史会话不能跨主机加载。
-- 模型只获得 `terminal_command` 和 `read_output` 工具。
+- 操作当前主机只能通过 `terminal_command` 和 `read_output`。终端助手不提供服务器引用。
 - `terminal_command` 不创建新的 SSH exec channel，而是发送到用户当前打开的 PTY。
 - 当前实现发送消息时只附带终端连接和主机信息，不默认把整个终端滚动缓冲区写入模型历史。
 - 通过 AI 执行的命令输出以结构化 Tool Result 进入会话历史。
+
+### 4.3 自定义 Skills
+
+在「设置 → AI 助手 → Skills」新建、编辑、停用或删除 Skill。新面板的目录为空。名称和任务指令必填，引用标识在留空时取自名称，支持中文、字母、数字、下划线和连字符。引用标识在面板内唯一，英文字母统一转为小写。
+
+新建的 Skill 默认启用，编辑时保留原有状态，可在列表中切换启停。每个 Skill 可以指定适用的助手。全局助手可单独使用 Skill，也可通过 `@` 指定服务器。终端助手始终绑定当前终端。Skill 可调用当前助手的全部可用工具，包括已接入且可用的 MCP 工具。主机策略、命令风险判断、Plus 校验和审批流程保持不变。
+
+可直接让全局助手管理自定义 Skill，例如“把这次排查过程保存成磁盘巡检 Skill”或“停用每周汇总 Skill”。查询列表包含停用项，只有查看详情时才读取指令正文。修改和删除按 ID 与版本执行，审批期间发生变更会拒绝落库。保存后会同步更新已连接助手的引用菜单和当前打开的设置列表。终端助手只能引用适用于终端的 Skill。
+
+两个助手共用 `agent-sender.vue`。输入 `@` 可按名称、引用标识或描述搜索。用方向键切换，Enter、Tab 或点击选中，Esc 保留原文并关闭菜单。选中的引用保留在光标位置，Skill 用蓝色高亮，服务器用绿色高亮。同名时显示 Skill 的引用标识或服务器地址。在引用末尾按退格或开头按 Delete 可以整段删除，直接修改引用内部文字会解除绑定。每轮最多选择一个 Skill，全局助手还可以同时引用多台服务器。
+
+服务端在 `agent-skill.db` 中保存定义，每次修改递增版本。连接时通过 `ready.skills` 下发已启用的公开目录，变更后通过 `skills_updated` 同步给已连接的助手。客户端提交的 `skillInvocation` 只包含 `skillId`、`version` 和可选的空对象 `arguments`。服务端按 ID、版本、启用状态和作用域校验，拒绝客户端注入指令或工具配置。自定义指令按用户消息处理，不能覆盖系统规则。
+
+`referenceSpans` 按正文位置记录每个引用的 `type`、`id`、`start` 和 `end`，按 UTF-16 码元计数，包含起点，不包含终点。服务端核对引用对象、顺序、范围和对应原文，`turn_start` 返回核实后的公开引用。原文和引用信息分开保存，只在发送给模型的副本中逐处标注 ID。历史引用保留 Skill 的 ID、引用标识、版本和当时的指令，仅供理解上下文。会话详情不返回指令快照或内部压缩摘要。
+
+Web 编辑和重新生成通过一次 `ws_agent_run` 发送 `editTurnIndex`、`editTurnCount` 和 `editUpdatedAt`。重新生成沿用原引用，编辑时可以删除或替换。服务端在会话锁内核对版本、轮次数和引用，在内存中生成编辑分支，保存成功才替换原历史。失败或中止时保留原记录，已有工具操作的中断记录单独保存为“已中断”分支。
 
 ## 5. 普通运维 Agent 主时序
 
@@ -162,8 +179,8 @@ sequenceDiagram
   participant SSH as SSH/SFTP Pool
   participant Host as 远程主机
 
-  User->>UI: 输入任务并选择模型、权限和主机
-  UI->>WS: ws_agent_run(sessionId?, input, modelId, permission, hostIds, scope=ops)
+  User->>UI: 输入任务，可选 Skill 与服务器
+  UI->>WS: ws_agent_run(sessionId?, input, modelId, permission, skillInvocation?, mentionedHostIds?, referenceSpans?, scope=ops)
   WS->>Gateway: 接收并校验请求
 
   alt 没有现有会话
@@ -537,6 +554,9 @@ Shell 安全策略采用开放式授权模型，不维护“已知安全命令�
 | `host_list` | read | 免费 | NeDB | 只返回本轮显式选择的主机 |
 | `host_status` | read | 免费 | SSH exec | 返回结构化系统状态 |
 | `script_list` | read | 免费 | NeDB/脚本库 | 返回内置和用户脚本 |
+| `skill_list`、`skill_get` | read | 免费 | 面板 | 全局助手查询目录和单条详情 |
+| `skill_create`、`skill_update` | write | Plus | 面板 | 全局助手新建、部分修改及启停，协助模式需确认 |
+| `skill_delete` | delete | Plus | 面板 | 全局助手删除，协助和授权模式均需确认 |
 | `run_script` | 按内容判定 | 写入/删除需 Plus | SSH exec | 按脚本内容分类并校验哈希 |
 | `exec_command` | 按内容判定 | 写入/删除需 Plus | SSH exec | 经过统一 Shell 分类 |
 | `read_file` | read | 免费 | SFTP | 敏感读取需审批 |
@@ -601,14 +621,17 @@ Provider 层将三类服务适配为统一的 AI SDK 模型。请求中的模型
   title,
   scope,              // ops | terminal
   hostId,             // terminal 会话绑定主机
-  hostIds,            // 本会话主机集合
+  hostIds,            // 终端绑定或旧会话兼容字段
   modelId,
   permission,
   messages,           // AI SDK ModelMessage[]
   turnMeta: [
     {
       createdAt,
-      usage
+      usage,
+      skillInvocation,    // 可选，含服务端指令快照
+      mentionedHosts,     // 可选，按正文顺序保存 hostId、name 和 address
+      referenceSpans      // 可选，行内引用的类型、ID 和文字范围
     }
   ],
   toolMeta: {
@@ -649,19 +672,23 @@ Agent 会话不按时间自动清理，仅支持用户主动删除单个会话�
 
 | 方法 | 路径 | 用途 |
 | --- | --- | --- |
+| `GET` | `/api/v1/agent/skills` | 读取自定义 Skill 定义 |
+| `POST` | `/api/v1/agent/skills` | 新建 Skill |
+| `PUT` | `/api/v1/agent/skills/:id` | 携带当前版本更新 Skill 或启停状态 |
+| `DELETE` | `/api/v1/agent/skills/:id?version=…` | 按当前版本删除 Skill |
 | `GET` | `/api/v1/agent-sessions` | 按 scope/hostId 获取会话列表 |
 | `DELETE` | `/api/v1/agent-sessions` | 按作用域清空会话 |
 | `GET` | `/api/v1/agent-sessions/:id` | 获取完整会话 |
 | `PUT` | `/api/v1/agent-sessions/:id` | 更新标题、主机、模型或权限 |
 | `POST` | `/api/v1/agent-sessions/:id/fork` | 从指定问答或回答创建分支 |
-| `PUT` | `/api/v1/agent-sessions/:id/messages/:turnIndex` | 截断旧分支并准备重新发送编辑后的消息 |
+| `PUT` | `/api/v1/agent-sessions/:id/messages/:turnIndex` | 兼容旧客户端的独立截断操作，Web 编辑统一走 WebSocket |
 | `DELETE` | `/api/v1/agent-sessions/:id` | 删除会话 |
 
 ### 15.2 客户端发送到 `/ai-agent`
 
 | 事件 | 主要载荷 | 用途 |
 | --- | --- | --- |
-| `ws_agent_run` | `sessionId?`、`input`、`modelId`、`permission`、`hostIds`、`scope`；终端作用域另带 `hostId`、`terminalPermission`、`terminalContext` | 启动一轮任务 |
+| `ws_agent_run` | `sessionId?`、`input`、`modelId`、`permission`、`scope`、`skillInvocation?`、`referenceSpans?`，编辑时带 `editTurnIndex`、`editTurnCount` 和 `editUpdatedAt`，全局可带 `mentionedHostIds`，终端另带 `hostIds`、`hostId`、`terminalPermission`、`terminalContext` | 启动一轮任务 |
 | `ws_agent_approve` | `requestId`、`approved`、`scope` | 回复审批 |
 | `ws_agent_stop` | 无 | 中止当前任务 |
 | `ws_terminal_command_progress` | `requestId`、`output`、`durationMs` | 回传 PTY 命令进度 |
@@ -673,7 +700,7 @@ Agent 会话不按时间自动清理，仅支持用户主动删除单个会话�
 
 | 类别 | type |
 | --- | --- |
-| 初始化 | `ready`、`session_created`、`turn_start`、`pending_approvals` |
+| 初始化与目录更新 | `ready`、`skills_updated`、`session_created`、`turn_start`、`pending_approvals` |
 | 模型流 | `reasoning_delta`、`text_delta`、`step_finish`、`finish` |
 | 工具 | `tool_call`、`tool_progress`、`tool_result`、`tool_denied`、`tool_requires_plus` |
 | 模型等待 | `awaiting_model`、`model_resumed` |
@@ -726,6 +753,7 @@ web/src/
 ├── composables/
 │   ├── useAgentSession.js     # 前端会话与 Socket 状态
 │   ├── agentMessages.js       # Agent 事件归约
+│   ├── agentReferences.js     # 行内引用、选区变更与发送数据
 │   └── agentTools.js          # 前端工具能力展示
 └── views/terminal/components/
     ├── terminal-ai-chat.vue   # 终端 AI 侧栏

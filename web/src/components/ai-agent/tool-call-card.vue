@@ -133,6 +133,12 @@ const toolLabel = computed(() => props.part.toolInfo?.displayName || TOOL_LABELS
 /** 卡片折叠时显示最能说明这次调用干了什么的那个参数 */
 const summary = computed(() => {
   const input = props.part.input || {}
+  if (props.part.tool?.startsWith('skill_')) {
+    const result = props.part.output
+    if (result?.slug) return `@${ result.slug }`
+    if (result?.skills) return `${ result.total } 个 Skill`
+    return input.name || input.keyword || input.skillId || ''
+  }
   if (props.part.tool === 'run_script') {
     const scriptName = input.scriptName || props.part.output?.scriptName
     if (scriptName) return `脚本: ${ scriptName }`

@@ -18,6 +18,7 @@ import { execCommand, withSftp, DEFAULT_TIMEOUT_MS } from '../ssh.js'
 import { fit, read as readOutput } from '../output-store.js'
 import { writeAudit, ACTION } from '../audit.js'
 import { normalizeHostPolicy } from '../policy.js'
+import { executeSkillChange, querySkills, readSkill, skillMutations } from '../skills/management.js'
 import { resolveHostAccess } from '../host-access.js'
 import { classifyReadPath, DataRisk, stricterDataRisk } from '../data-policy.js'
 import { Effect } from '../policy.js'
@@ -593,7 +594,7 @@ export async function listDir(ctx, input) {
 // ------------------------------------------------------------- read_output
 
 export async function readOutputTool(ctx, input) {
-  const result = readOutput(input.handle, { ...input, sessionId: ctx.sessionId })
+  const result = readOutput(input.handle, { ...input, sessionId: ctx.sessionId, mentionedHostIds: ctx.mentionedHostIds })
   if (!result.ok) return fail(result.error)
   return ok(result)
 }
@@ -678,7 +679,17 @@ export async function terminalCommand(ctx, input, options = {}) {
   return result.outcome ? { ok: false, outcome: result.outcome, data } : ok(data)
 }
 
+// Skill 写入复用设置页的存储层。审批等待期间授权可能失效，落库前再次校验。
+async function mutateSkill(tool, ctx, { toolCallId }) {
+  const access = await checkRestrictedToolAccess(ctx, tool, tool === 'skill_delete' ? Effect.DELETE : Effect.WRITE, toolCallId)
+  if (!access.ok) return access
+  return executeSkillChange(ctx, tool, toolCallId)
+}
+
 export const EXECUTORS = {
+  skill_list: querySkills,
+  skill_get: readSkill,
+  ...Object.fromEntries(skillMutations.map(tool => [tool, (ctx, input, options) => mutateSkill(tool, ctx, options)])),
   ...Object.fromEntries(Object.keys(PANEL_BATCH_SCHEMAS).map(tool => [tool,
     (ctx, input, options) => executeRestrictedTool(tool, ctx, input, options)])),
   script_get: scriptGet,

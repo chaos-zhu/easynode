@@ -9,6 +9,9 @@ export class HostAccessError extends Error {}
 
 export async function resolveHostAccess(hostId, ctx, effect, { requireSelected = true } = {}) {
   if (!hostId) throw new HostAccessError('缺少 hostId，请先调用 host_list 获取')
+  if (ctx.mentionedHostIds && !ctx.mentionedHostIds.has(hostId)) {
+    throw new HostAccessError('本轮只能操作通过 @ 引用的服务器')
+  }
   if (requireSelected && ctx.scope !== 'ops' && (!(ctx.allowedHostIds instanceof Set) || !ctx.allowedHostIds.has(hostId))) {
     throw new HostAccessError('当前会话未授权访问该主机，请先选择目标主机')
   }

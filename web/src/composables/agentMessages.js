@@ -14,6 +14,8 @@
  *   { type: 'tool',      toolCallId, tool, input, status, output, error, durationMs, risk, approval }
  */
 
+import { inlineMessage } from './agentReferences.js'
+
 export const ToolStatus = {
   RUNNING: 'running',
   AWAITING_APPROVAL: 'awaiting-approval',
@@ -75,11 +77,25 @@ function sealReasoning(message) {
 function applyToolResult(part, output) {
   part.output = output
   if (part.status === ToolStatus.DENIED) return
-  part.status = ToolStatus.DONE
-  if (part.tool !== 'terminal_command' || !output) return
-  if (Number.isFinite(output.durationMs)) part.durationMs = output.durationMs
-  if (output.outcome === 'interrupted') part.status = ToolStatus.INTERRUPTED
-  else if (output.error || (output.outcome && output.outcome !== 'completed_after_interrupt')) part.status = ToolStatus.ERROR
+  if (part.tool === 'terminal_command' && output) {
+    if (Number.isFinite(output.durationMs)) part.durationMs = output.durationMs
+    if (output.outcome === 'interrupted') {
+      part.status = ToolStatus.INTERRUPTED
+      return
+    }
+    if (output.outcome === 'completed_after_interrupt' && !output.error) {
+      part.status = ToolStatus.DONE
+      return
+    }
+    if (output.outcome) part.status = ToolStatus.ERROR
+  }
+  // MCP 的成功响应也可以有名为 error 的业务字段，以执行事件为准。
+  const isMcp = part.toolInfo?.source?.type === 'mcp' || part.tool?.startsWith('mcp_')
+  if (part.status === ToolStatus.ERROR || output?.__error || (!isMcp && output?.error)) {
+    const error = output?.__error ? output.value : output?.error
+    part.status = ToolStatus.ERROR
+    if (error) part.error = String(error)
+  } else part.status = ToolStatus.DONE
 }
 
 /**
@@ -103,6 +119,12 @@ export function applyEvent(state, event) {
       state.policy = event.policy
       state.clamped = event.clamped
       state.availableTools = event.availableTools || []
+      const user = current()
+      if (user?.role === 'user') {
+        if (event.skillInvocation) user.skillInvocation = event.skillInvocation
+        if (event.mentionedHosts) user.mentionedHosts = event.mentionedHosts
+        if (event.referenceSpans) user.referenceSpans = event.referenceSpans
+      }
       state.messages.push(createAssistantMessage())
       break
     }
@@ -147,6 +169,10 @@ export function applyEvent(state, event) {
     case 'tool_progress': {
       const part = findToolPart(state.messages, event.toolCallId)
       if (!part) break
+      if (event.phase === 'error' && part.status !== ToolStatus.DENIED && part.output?.type !== 'panel_batch_result') {
+        part.status = ToolStatus.ERROR
+        if (event.error) part.error = event.error
+      }
       if (event.panelBatchResult) {
         part.output = event.panelBatchResult
         part.status = ToolStatus.DONE
@@ -176,7 +202,7 @@ export function applyEvent(state, event) {
       if (!part) break
       if (event.toolInfo) part.toolInfo = event.toolInfo
       if (event.targetHost) part.targetHost = event.targetHost
-      if (part.output?.type === 'panel_batch_result') break
+      if (part.output?.type === 'panel_batch_result' || part.status === ToolStatus.DENIED) break
       if (event.error) {
         part.status = ToolStatus.ERROR
         part.error = event.error
@@ -434,11 +460,13 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
     if (raw.role === 'user') {
       sealTurnUsage()
       activeTurnMeta = turnMeta[userTurnIndex] || null
+      const { text, references } = inlineMessage(joinText(raw.content), activeTurnMeta || {})
       messages.push({
         id: nextId('u'),
         role: 'user',
-        parts: [{ type: 'text', text: joinText(raw.content) },],
-        createdAt: Number(turnMeta[userTurnIndex]?.createdAt) || 0
+        parts: [{ type: 'text', text },],
+        ...references,
+        createdAt: Number(activeTurnMeta?.createdAt) || 0
       })
       userTurnIndex += 1
       continue
@@ -463,7 +491,8 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
               ? { ...part.input, scriptName: meta.scriptName }
               : part.input,
             // 结果由后面的 tool 消息填，填不上说明历史残缺
-            status: meta.panelBatchResult ? ToolStatus.DONE : meta.denied ? ToolStatus.DENIED : ToolStatus.RUNNING,
+            status: meta.panelBatchResult ? ToolStatus.DONE : meta.denied ? ToolStatus.DENIED
+              : meta.failed ? ToolStatus.ERROR : ToolStatus.RUNNING,
             ...(meta.panelBatchResult ? { output: meta.panelBatchResult } : {}),
             durationMs: meta.durationMs,
             risk: meta.risk && meta.risk !== 'normal'

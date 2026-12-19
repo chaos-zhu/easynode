@@ -11,6 +11,7 @@ const testFiles = [
   'test-terminal-links.mjs',
   'test-agent-messages.js',
   'test-agent-session.js',
+  'test-agent-references.js',
   'test-terminal-tool-card.js',
   'test-panel-batch-preview.js',
   'test-sticky-bottom.js',

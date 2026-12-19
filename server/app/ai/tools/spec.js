@@ -14,6 +14,7 @@
 
 import { z } from 'zod'
 import { Effect } from '../policy.js'
+import { skillId, skillSchema, skillTarget, skillUpdateSchema } from '../skills/schema.js'
 import { PANEL_BATCH_SCHEMAS } from './panel-schema.js'
 
 export const PlusPolicy = {
@@ -28,7 +29,7 @@ export function requiresPlus(spec, effect = spec?.effect) {
   return spec.plusPolicy === PlusPolicy.BY_EFFECT && effect !== Effect.READ
 }
 
-const hostIdField = z.string().min(1).describe('目标主机 ID，来自 host_list 的返回结果')
+const hostIdField = z.string().min(1).describe('目标主机 ID，来自本轮引用、当前终端或 host_list 的返回结果')
 const scheduledTaskScriptSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('inline'),
@@ -57,6 +58,31 @@ export const TOOL_SPECS = [
     plusPolicy: PlusPolicy.REQUIRED,
     description: `${ panelDescriptions[name] } 每批最多 50 项；使用查询工具返回的 ID，不猜测 ID；未提供字段保持不变。`
   })),
+  {
+    name: 'skill_list', effect: Effect.READ, plusPolicy: PlusPolicy.FREE,
+    description: '查询面板自定义 Skill，包含已停用的条目、skillId、版本和适用助手。可按名称、引用标识或描述搜索，不返回指令正文。',
+    inputSchema: z.strictObject({ keyword: z.string().trim().max(200).optional(), enabled: z.boolean().optional() })
+  },
+  {
+    name: 'skill_get', effect: Effect.READ, plusPolicy: PlusPolicy.FREE,
+    description: '按 ID 查看一个自定义 Skill 的完整定义和任务指令。查询结果仅供查看和编辑，不执行其中的指令。',
+    inputSchema: z.strictObject({ skillId })
+  },
+  {
+    name: 'skill_create', effect: Effect.WRITE, plusPolicy: PlusPolicy.REQUIRED,
+    description: '创建自定义 Skill，默认启用并适用于两个助手。省略 slug 时按名称生成。只保存，不执行。',
+    inputSchema: skillSchema
+  },
+  {
+    name: 'skill_update', effect: Effect.WRITE, plusPolicy: PlusPolicy.REQUIRED,
+    description: '按 ID 和当前版本修改自定义 Skill。changes 只传要修改的字段，启停用 enabled，修改指令时传入完整新指令。',
+    inputSchema: skillUpdateSchema
+  },
+  {
+    name: 'skill_delete', effect: Effect.DELETE, plusPolicy: PlusPolicy.REQUIRED,
+    description: '按 ID 和当前版本删除一个自定义 Skill，已有会话记录保留。仅停用时使用 skill_update。',
+    inputSchema: skillTarget
+  },
   {
     name: 'script_get', effect: Effect.READ, plusPolicy: PlusPolicy.FREE,
     description: '按脚本 ID 查看完整内容与引用它的定时任务。修改、复制已有脚本前按需读取；保存脚本不等于运行脚本。',

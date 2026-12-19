@@ -257,6 +257,27 @@ console.log('\n========== 编辑消息分支 ==========')
   })
   await store.saveCompaction(created.id, { summary: '旧摘要', upTo: 4 })
 
+  const original = await store.getSession(created.id)
+  const editSession = store.prepareUserEdit(original, 1, '新的追问')
+  const candidate = await store.loadForModel(created.id, { editSession })
+  expect('模型只看到编辑前缀', candidate.messages.length, 4)
+  expect('编辑准备阶段不更改原历史和摘要', await store.getSession(created.id), original)
+  const patch = { editSession, newMessages: [userMsg('新的追问'), assistantMsg('新的回复')] }
+  const interrupted = await store.appendTurn(created.id, { ...patch, interruptedEdit: true })
+  assert('中止的工具操作单独存档', interrupted.id !== original.id)
+  expect('中止时保留原记录', await store.getSession(created.id), original)
+  const committed = await store.appendTurn(created.id, patch)
+  expect('编辑成功一次性替换原记录', committed.messages.slice(4), patch.newMessages)
+  expect('编辑成功移除旧摘要', committed.compaction, null)
+  let stale = false
+  try {
+    await store.appendTurn(created.id, patch)
+  } catch (error) {
+    stale = error.message.includes('会话已变更')
+  }
+  assert('旧版本编辑不能覆盖新历史', stale)
+  await store.removeSession(interrupted.id)
+
   const truncated = await store.truncateForUserEdit(created.id, 1, '新的追问')
   expect('编辑时保留前序历史', truncated.messages.length, 4)
   expect('编辑时同步截断消息时间', truncated.turnMeta.length, 1)

@@ -94,7 +94,7 @@ const settingTabs = [
     label: 'AI 助手',
     name: 'ai-agent',
     title: 'AI 助手',
-    description: '配置模型服务、外部工具和主机权限策略。',
+    description: '配置模型服务、自定义 Skills、外部工具和主机权限策略。',
     component: AiAgent,
     layout: 'ai',
     lazy: true

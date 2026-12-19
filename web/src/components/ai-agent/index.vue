@@ -63,7 +63,8 @@
 
             <AssistantInfoPopover
               scope="ops"
-              :tools="options.tools"
+              :tools="displayedTools"
+              :selected-host-count="selectedHostCount"
               :preset="settings.preset"
               :plus-available="options.plusAvailable"
               :connected="connected"
@@ -164,13 +165,14 @@
               <div ref="bodyRef" class="body_inner">
                 <div v-if="!state.messages.length" class="empty_state">
                   <el-icon class="empty_icon"><ChatDotRound /></el-icon>
-                  <p class="empty_title">直接描述问题或任务；需要操作服务器时，告诉我目标名称、地址或分组</p>
+                  <p class="empty_title">直接描述任务，或输入 @ 选择 Skill 和目标服务器</p>
                 </div>
 
                 <MessageItem
                   v-for="(message, index) in state.messages"
                   :key="message.id"
                   :message="message"
+                  :skills="options.skills"
                   :running="state.running"
                   :waiting-for-model="state.waitingForModel && index === state.messages.length - 1"
                   :editable="message.role === 'user' && !state.running"
@@ -214,11 +216,12 @@
           </div>
 
           <footer class="agent_footer">
-            <ChatSender
+            <AgentSender
               ref="senderRef"
               v-model:value="draft"
+              v-model:references="draftReferences"
+              :skills="options.skills"
               :loading="state.running"
-              :placeholder="senderPlaceholder"
               @submit="handleSend"
               @cancel="stop"
             />
@@ -251,7 +254,7 @@ import {
 } from '@element-plus/icons-vue'
 import CustomCodeBlock from './custom-code-block.vue'
 import { EventBus } from '@/utils'
-import ChatSender from '../common/chat-sender.vue'
+import AgentSender from './agent-sender.vue'
 import MessageItem from './message-item.vue'
 import ApprovalPrompt from './approval-prompt.vue'
 import ModeSwitcher from './mode-switcher.vue'
@@ -264,7 +267,7 @@ import { useStickyBottom } from '@/composables/useStickyBottom'
 import useMobileWidth from '@/composables/useMobileWidth'
 import { PRESET_FALLBACK } from './presets'
 
-const { proxy: { $api, $message, $store, $router } } = getCurrentInstance()
+const { proxy: { $message, $store, $router } } = getCurrentInstance()
 
 const visible = defineModel('show', { type: Boolean, default: false })
 const emit = defineEmits(['status-change',])
@@ -272,6 +275,11 @@ const emit = defineEmits(['status-change',])
 const {
   connected,
   connectError,
+  draft,
+  draftReferences,
+  displayedTools,
+  selectedHostCount,
+  editAndResend,
   state,
   options,
   settings,
@@ -297,7 +305,6 @@ const {
 
 const { isMobileScreen } = useMobileWidth()
 
-const draft = ref('')
 const senderRef = ref(null)
 const scrollRef = ref(null)
 const bodyRef = ref(null)
@@ -341,7 +348,6 @@ const windowStyle = computed(() => {
     height: `${ windowGeometry.height }px`
   }
 })
-const senderPlaceholder = '输入任务或者问题，Enter 发送'
 
 // 后端 ready 事件之前也要有预设可选，否则首次打开是空下拉
 const presets = computed(() => (options.presets.length ? options.presets : PRESET_FALLBACK))
@@ -556,6 +562,7 @@ function focusSender() {
 // 保持与旧 Chat 助手一致：由全局 EventBus 直接唤起并写入输入框。
 function handleExternalInput(text) {
   const wasVisible = visible.value
+  draftReferences.value = {}
   draft.value = String(text || '')
   visible.value = true
   if (wasVisible) focusSender()
@@ -593,20 +600,21 @@ onBeforeUnmount(() => {
   stopStickyBottom()
 })
 
-function handleSend(text) {
+function handleSend(text, references) {
   if (!connected.value) return $message.error('未连接到服务端')
   if (!settings.modelId) return $message.warning('请先在 AI 设置中配置模型')
   draft.value = ''
-  send(text)
+  draftReferences.value = {}
+  send(text, { references })
   scrollToBottom()
 }
 
-async function handleConfirmEdit(message, content) {
+async function handleConfirmEdit(message, content, references) {
   if (!content) return $message.warning('消息内容不能为空')
   if (state.running) return $message.warning('请等待当前任务结束后再编辑')
 
   try {
-    await editAndResend(message, content)
+    await editAndResend(message, content, { references })
     editingMessageId.value = ''
     scrollToBottom()
   } catch (error) {
@@ -638,7 +646,6 @@ async function handleFork(message) {
 
   try {
     await forkSession(turnIndex, message.sourceIndex)
-    draft.value = ''
     editingMessageId.value = ''
     showSessions.value = false
     scrollToBottom()
@@ -651,7 +658,6 @@ async function handleFork(message) {
 function handleNewSession() {
   if (state.running) return $message.warning('当前任务仍在执行，请先停止')
   resetConversation()
-  draft.value = ''
   editingMessageId.value = ''
   nextTick(() => senderRef.value?.focus())
 }
@@ -670,30 +676,6 @@ async function handleSelectSession(id) {
   } catch (error) {
     $message.error(`加载会话失败: ${ error.message }`)
   }
-}
-
-async function editAndResend(message, content) {
-  if (!state.sessionId) throw new Error('当前消息尚未保存，请稍后再试')
-
-  const messageIndex = state.messages.findIndex((item) => item.id === message.id)
-  const turnIndex = state.messages
-    .filter((item) => item.role === 'user')
-    .findIndex((item) => item.id === message.id)
-
-  if (messageIndex === -1 || turnIndex === -1) throw new Error('未找到要编辑的消息')
-
-  const { data } = await $api.editAgentSessionMessage(state.sessionId, { turnIndex, content })
-
-  // 服务端已经从本条用户消息开始截断历史；本地也丢弃同一段，再以新内容开启本轮。
-  state.messages.splice(messageIndex)
-  state.pendingApprovals.splice(0)
-  state.title = data.title
-  state.usage = { ...state.usage, ...(data.usage || {}) }
-  state.turnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, reasoningTokens: 0 }
-  state.aborted = false
-  state.error = null
-  state.finishReason = ''
-  send(content)
 }
 
 async function handleRemoveSession(id) {

@@ -16,6 +16,7 @@
 
 import { AgentSessionDB } from '../utils/db-class.js'
 import { buildSummaryMessages, compactMessages } from './compaction.js'
+import { withReferenceHistory } from './references.js'
 import { normalizeMode } from './policy.js'
 
 const agentSessionDB = new AgentSessionDB().getInstance()
@@ -397,15 +398,8 @@ export async function removeSessions(filter = {}) {
   return agentSessionDB.removeAsync(query, { multi: true })
 }
 
-/**
- * 用户编辑历史消息时，从该轮开始删除旧分支。
- *
- * 新内容不会在这里落盘，而是由随后的 appendTurn 与新的模型响应一起保存，
- * 这样不会让模型历史里出现两条相同的用户消息。turnIndex 用用户消息的序号
- * 而非底层数组下标，前端不需要了解 tool / assistant 消息如何穿插保存。
- */
-export async function truncateForUserEdit(id, turnIndex, content) {
-  const session = await getSession(id)
+// 仅在内存中准备编辑分支。模型启动、引用校验或生成失败都不改动旧历史。
+export function prepareUserEdit(session, turnIndex, content) {
   if (!session) throw new Error('会话不存在')
   if (!Number.isInteger(turnIndex) || turnIndex < 0) throw new Error('消息序号无效')
   if (typeof content !== 'string' || !content.trim()) throw new Error('消息内容不能为空')
@@ -433,8 +427,7 @@ export async function truncateForUserEdit(id, turnIndex, content) {
     turnMeta: (session.turnMeta || []).slice(0, turnIndex),
     toolMeta,
     // 原摘要可能包含被编辑的旧消息，不能继续作为模型上下文。
-    compaction: null,
-    updatedAt: Date.now()
+    compaction: null
   }
 
   // 只有标题仍是系统根据首条消息自动生成的，才跟随首次提问的编辑更新；
@@ -443,7 +436,15 @@ export async function truncateForUserEdit(id, turnIndex, content) {
     update.title = deriveTitle([...retainedMessages, { role: 'user', content: content.trim() }])
   }
 
-  await agentSessionDB.updateAsync({ _id: id }, { $set: update })
+  return { ...session, ...update }
+}
+
+// 兼容仍通过 REST 单独截断会话的旧客户端。
+export async function truncateForUserEdit(id, turnIndex, content) {
+  const { messages, turnMeta, toolMeta, compaction, title } = prepareUserEdit(await getSession(id), turnIndex, content)
+  await agentSessionDB.updateAsync({ _id: id }, { $set: {
+    messages, turnMeta, toolMeta, compaction, title, updatedAt: Date.now()
+  } })
   return getSession(id)
 }
 
@@ -458,10 +459,10 @@ export async function truncateForUserEdit(id, turnIndex, content) {
  * @returns {{ messages, repaired, dropped, compacted, session }}
  */
 export async function loadForModel(id, options = {}) {
-  const session = await getSession(id)
+  const session = options.editSession || await getSession(id)
   if (!session) return { messages: [], repaired: 0, dropped: 0, compacted: false, session: null }
 
-  const all = session.messages || []
+  const all = withReferenceHistory(session.messages || [], session.turnMeta)
   let compaction = session.compaction
   // 摘要本身始终是有效上下文；upTo 只表示"替换掉开头多少条"，
   // 被裁剪归零后摘要仍然要带上，否则模型会突然失忆
@@ -485,8 +486,9 @@ export async function loadForModel(id, options = {}) {
       // 摘要生成失败的降级路径没有摘要文本，不落库，避免把历史白丢
       if (result.summary) {
         const upTo = covered + result.splitAt
-        await saveCompaction(id, { summary: result.summary, upTo })
-        compaction = { summary: result.summary, upTo }
+        compaction = { summary: result.summary, upTo, createdAt: Date.now() }
+        if (options.editSession) session.compaction = compaction
+        else await saveCompaction(id, compaction)
         usable = true
         covered = upTo
       }
@@ -545,7 +547,7 @@ export async function saveCompaction(id, { summary, upTo }) {
  * @param {object} [payload.usage] 本轮 token 用量
  */
 export async function appendTurn(id, payload = {}) {
-  const session = await getSession(id)
+  const session = payload.editSession || await getSession(id)
   if (!session) throw new Error(`会话不存在: ${ id }`)
 
   const incoming = Array.isArray(payload.newMessages) ? payload.newMessages : []
@@ -562,6 +564,7 @@ export async function appendTurn(id, payload = {}) {
       const meta = {
         createdAt: index === 0 && Number(payload.createdAt) > 0 ? Number(payload.createdAt) : Date.now()
       }
+      if (index === 0 && payload.references) Object.assign(meta, payload.references)
       if (index === 0 && payload.usage) meta.usage = normalizeTurnUsage(payload.usage)
       return meta
     }
@@ -587,7 +590,7 @@ export async function appendTurn(id, payload = {}) {
     .filter((message) => message.role === 'user')
     .length
 
-  const update = {}
+  const update = payload.editSession ? { title: session.title, compaction: null } : {}
   if (session.compaction?.summary) {
     update.compaction = { ...session.compaction, upTo: Math.max(0, covered - dropped) }
   }
@@ -604,12 +607,21 @@ export async function appendTurn(id, payload = {}) {
     turnMeta: [...existingTurnMeta, ...incomingTurnMeta].slice(droppedUserCount),
     toolMeta,
     usage,
-    updatedAt: Date.now()
+    updatedAt: Math.max(Date.now(), (session.updatedAt || 0) + 1)
   })
 
   // 首轮结束后用第一条用户消息生成标题
   if (session.title === '新会话') update.title = deriveTitle(bounded)
 
-  await agentSessionDB.updateAsync({ _id: id }, { $set: update })
-  return getSession(id)
+  if (payload.editSession && payload.interruptedEdit) {
+    const record = { ...session, ...update, title: '已中断 · ' + session.title, createdAt: Date.now() }
+    delete record.id
+    return normalize(await agentSessionDB.insertAsync(record))
+  }
+
+  const query = { _id: id }
+  if (payload.editSession) query.updatedAt = session.updatedAt
+  const { affectedDocuments } = await agentSessionDB.updateAsync(query, { $set: update }, { returnUpdatedDocs: true })
+  if (!affectedDocuments) throw new Error('会话已变更，请刷新后再试')
+  return normalize(affectedDocuments)
 }

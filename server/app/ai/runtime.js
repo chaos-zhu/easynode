@@ -12,6 +12,8 @@
 import { streamText, stepCountIs } from 'ai'
 import { createHash } from 'node:crypto'
 import { resolveModel } from './provider.js'
+import { resolveReferences, publicReferences, withReferences } from './references.js'
+import { prepareSkillChange, skillMutations } from './skills/management.js'
 import { buildTools } from './tools/index.js'
 import { getToolSpec, requiresPlus } from './tools/spec.js'
 import { loadToolDefinitions, publicToolMetadata, toolInfo } from './tools/registry.js'
@@ -148,6 +150,22 @@ function createToolApproval(ctx) {
     let scheduledTaskHash = null
     let hostPolicies = []
     let panelBatchHash = null
+    let skillChange = null
+
+    if (skillMutations.includes(toolCall.toolName)) {
+      try {
+        if (ctx.scope !== 'ops') throw new Error('仅全局助手可管理 Skill')
+        skillChange = await prepareSkillChange(toolCall.toolName, input)
+        approvalInput = skillChange.preview
+        targets = [`${ approvalInput.name } (@${ approvalInput.slug })`]
+        if (effect === Effect.DELETE) {
+          risk = Risk.HIGH
+          reason = { level: risk, category: '删除 Skill', reason: '删除后无法再引用该 Skill，已有会话记录会保留。' }
+        }
+      } catch (error) {
+        return denyToolCall(ctx, toolCall, input, error.message, 'Skill 管理')
+      }
+    }
 
     if (Object.hasOwn(PANEL_BATCH_SCHEMAS, toolCall.toolName)) {
       try {
@@ -378,7 +396,8 @@ function createToolApproval(ctx) {
         sensitiveDisclosure,
         scriptHash,
         scheduledTaskHash,
-        panelBatchHash
+        panelBatchHash,
+        skillChange
       })
       return 'not-applicable'
     }
@@ -421,7 +440,8 @@ function createToolApproval(ctx) {
         sensitiveDisclosure,
         scriptHash,
         scheduledTaskHash,
-        panelBatchHash
+        panelBatchHash,
+        skillChange
       })
       return { type: 'approved' }
     }
@@ -447,6 +467,7 @@ function authorizePreparedCall(ctx, toolCallId, prepared) {
   if (prepared.approvedReadPath) ctx.approvedReads.set(toolCallId, prepared.approvedReadPath)
   if (prepared.sensitiveDisclosure) ctx.sensitiveOutputs.add(toolCallId)
   if (prepared.scriptHash) ctx.authorizedScripts.set(toolCallId, prepared.scriptHash)
+  if (prepared.skillChange) ctx.authorizedSkillChanges.set(toolCallId, prepared.skillChange)
   if (prepared.panelBatchHash) ctx.authorizedPanelBatches.set(toolCallId, prepared.panelBatchHash)
   if (prepared.scheduledTaskHash) ctx.authorizedScheduledTasks.set(toolCallId, prepared.scheduledTaskHash)
 }
@@ -477,13 +498,15 @@ function denyToolCall(ctx, toolCall, input, reason, category) {
  * @param {(event: object) => void} params.emit 推送事件给前端
  * @returns {Promise<{ finishReason: string, usage: object, text: string }>}
  */
-export async function runTurn(params) {
+export async function runTurn(params, resolvedReferences) {
   const { sessionId, userId, userMessage, signal, emit } = params
 
   const sessionMode = normalizeMode(params.scope === 'terminal'
     ? (params.terminalPermission || DEFAULT_PRESET)
     : (params.permission || DEFAULT_PRESET))
-  // 全局助手的请求与历史 hostIds 都不再限定范围，也不把完整主机目录塞进上下文。
+  const scope = params.scope || 'ops'
+  const { skill, meta } = resolvedReferences ?? await resolveReferences(params, scope)
+  // 旧 hostIds 仅用于终端，显式 @ 引用独立于会话和历史选择。
   const { hosts, policy } = await loadHostSummaries(params.scope === 'terminal' ? params.hostIds : [], sessionMode)
 
   if (params.scope === 'terminal' && hosts.length !== 1) {
@@ -507,7 +530,9 @@ export async function runTurn(params) {
     userId,
     policy,
     sessionMode,
-    scope: params.scope || 'ops',
+    scope,
+    skill,
+    mentionedHostIds: meta.mentionedHosts && new Set(meta.mentionedHosts.map(host => host.hostId)),
     terminalHostId: params.terminalHostId,
     terminalPermission: sessionMode,
     allowedHostIds: buildAllowedHostIds(params.scope === 'terminal' ? params.hostIds : []),
@@ -518,6 +543,7 @@ export async function runTurn(params) {
     authorizedScripts: new Map(),
     authorizedScheduledTasks: new Map(),
     authorizedPanelBatches: new Map(),
+    authorizedSkillChanges: new Map(),
     approvedReads: new Map(),
     sensitiveOutputs: new Set(),
     mcpClients: createMcpClientManager(signal),
@@ -550,13 +576,15 @@ export async function runTurn(params) {
     }
   }
 
-  const toolDefinitions = await loadToolDefinitions(ctx)
+  const available = await loadToolDefinitions(ctx)
+  const toolDefinitions = ctx.mentionedHostIds ? available.filter(tool => tool.name !== 'host_list') : available
   ctx.toolDefinitions = toolDefinitions
   ctx.toolDefinitionMap = new Map(toolDefinitions.map((definition) => [definition.name, definition]))
   const tools = buildTools(ctx, toolDefinitions)
 
   emit({
     type: 'turn_start',
+    ...publicReferences(meta),
     sessionId,
     modelId,
     policy: { mode: policy.mode, maxEffect: policy.maxEffect, preset: policy.preset },
@@ -573,6 +601,7 @@ export async function runTurn(params) {
   // 解析的。放到调用方会导致 resolveModel 被解析两次、两处配置还可能不一致。
   // 主动压缩的落库在 session-store 内部完成（只有那里有稳定的消息下标）。
   const history = await loadForModel(sessionId, {
+    editSession: params.editSession,
     model,
     contextLimit: effectiveContextLimit,
     signal
@@ -587,9 +616,11 @@ export async function runTurn(params) {
 
   // 应急压缩：撞上厂商的上下文上限后强制压一次重试。这条不落库，
   // 因为 token 估算不准是常态，没必要为一次意外改写会话。
-  const turnMessage = params.terminalContext
+  const contextualMessage = params.terminalContext
     ? withTerminalContext(userMessage, params.terminalContext, hosts[0])
     : userMessage
+  // 自定义指令由用户编写，只能以用户消息身份进入本轮上下文。
+  const turnMessage = withReferences(contextualMessage, meta)
   let working = [...history.messages, turnMessage]
   let attempt = 0
   for (;;) {

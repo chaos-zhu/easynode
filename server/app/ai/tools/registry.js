@@ -4,6 +4,11 @@ import { loadMcpDefinitions } from '../mcp/registry.js'
 
 const BUILTIN_LABELS = {
   host_metadata_batch_update: '批量修改主机元数据',
+  skill_list: '查询 Skills',
+  skill_get: '查看 Skill',
+  skill_create: '新建 Skill',
+  skill_update: '修改 Skill',
+  skill_delete: '删除 Skill',
   script_get: '查看脚本',
   script_batch_create: '批量新建脚本',
   script_batch_update: '批量修改脚本',

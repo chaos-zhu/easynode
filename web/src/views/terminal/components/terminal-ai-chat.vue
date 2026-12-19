@@ -25,9 +25,9 @@
       </el-tag>
       <AssistantInfoPopover
         scope="terminal"
-        :tools="options.tools"
+        :tools="displayedTools"
         :preset="settings.terminalPermission"
-        :selected-host-count="1"
+        :selected-host-count="selectedHostCount"
         :host-name="host.name"
         :plus-available="options.plusAvailable"
         :connected="connected"
@@ -131,6 +131,8 @@
             v-for="(message, index) in state.messages"
             :key="message.id"
             :message="message"
+            :skills="options.skills"
+            scope="terminal"
             :running="state.running"
             :waiting-for-model="state.waitingForModel && index === state.messages.length - 1"
             :editable="message.role === 'user' && !state.running"
@@ -178,11 +180,13 @@
     </div>
 
     <footer class="chat_footer">
-      <ChatSender
+      <AgentSender
         ref="senderRef"
         v-model:value="draft"
+        v-model:references="draftReferences"
+        :skills="options.skills"
+        scope="terminal"
         :loading="state.running"
-        placeholder="输入任务或问题，Enter 发送"
         @submit="handleSend"
         @cancel="stop"
       />
@@ -203,7 +207,7 @@
 import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Bottom, ChatDotRound, Close, Expand, Fold, Plus, Setting } from '@element-plus/icons-vue'
 import { setCustomComponents } from 'markstream-vue'
-import ChatSender from '@/components/common/chat-sender.vue'
+import AgentSender from '@/components/ai-agent/agent-sender.vue'
 import MessageItem from '@/components/ai-agent/message-item.vue'
 import ApprovalPrompt from '@/components/ai-agent/approval-prompt.vue'
 import ModeSwitcher from '@/components/ai-agent/mode-switcher.vue'
@@ -214,7 +218,6 @@ import { createTerminalCommandHandlers } from '@/composables/agentTerminal'
 import { useAgentSession } from '@/composables/useAgentSession'
 import { findPreviousUserMessage, findUserTurnIndex, messageText } from '@/composables/agentMessages'
 import { useStickyBottom } from '@/composables/useStickyBottom'
-import $api from '@/api'
 import CustomCodeBlock from '@/components/ai-agent/custom-code-block.vue'
 import { PRESET_FALLBACK } from '@/components/ai-agent/presets'
 import { EventBus } from '@/utils'
@@ -233,7 +236,6 @@ const senderRef = ref(null)
 const scrollRef = ref(null)
 const bodyRef = ref(null)
 const bottomRef = ref(null)
-const draft = ref('')
 const showSessions = ref(false)
 const editingMessageId = ref('')
 const isDark = computed(() => $store.isDark)
@@ -242,6 +244,11 @@ const presets = computed(() => (options.presets.length ? options.presets : PRESE
 const {
   connected,
   connectError,
+  draft,
+  draftReferences,
+  displayedTools,
+  selectedHostCount,
+  editAndResend,
   state,
   options,
   settings,
@@ -324,13 +331,14 @@ function terminalContext() {
   }
 }
 
-function handleSend(text) {
+function handleSend(text, references) {
   if (!connected.value) return $message.error('未连接到服务端')
   if (!settings.modelId) return $message.warning('请先在 AI 设置中配置模型')
   const context = terminalContext()
   if (!context) return $message.warning('当前终端未连接，无法读取上下文')
   draft.value = ''
-  send(text, { terminalContext: context })
+  draftReferences.value = {}
+  send(text, { references, terminalContext: context })
   scrollToBottom()
 }
 
@@ -366,12 +374,12 @@ async function handleClearSessions() {
   }
 }
 
-async function handleConfirmEdit(message, content) {
+async function handleConfirmEdit(message, content, references) {
   if (!content) return $message.warning('消息内容不能为空')
   try {
     const context = terminalContext()
     if (!context) return $message.warning('当前终端未连接，无法读取上下文')
-    await editAndResend(message, content, { terminalContext: context })
+    await editAndResend(message, content, { references, terminalContext: context })
     editingMessageId.value = ''
     scrollToBottom()
   } catch (error) {
@@ -405,7 +413,6 @@ async function handleFork(message) {
 
   try {
     await forkSession(turnIndex, message.sourceIndex)
-    draft.value = ''
     editingMessageId.value = ''
     showSessions.value = false
     scrollToBottom()
@@ -415,28 +422,9 @@ async function handleFork(message) {
   }
 }
 
-async function editAndResend(message, content, extra) {
-  if (!state.sessionId) throw new Error('当前消息尚未保存，请稍后再试')
-  const messageIndex = state.messages.findIndex((item) => item.id === message.id)
-  const turnIndex = state.messages
-    .filter((item) => item.role === 'user')
-    .findIndex((item) => item.id === message.id)
-  if (messageIndex === -1 || turnIndex === -1) throw new Error('未找到要编辑的消息')
-
-  const { data } = await $api.editAgentSessionMessage(state.sessionId, { turnIndex, content })
-  state.messages.splice(messageIndex)
-  state.pendingApprovals.splice(0)
-  state.title = data.title
-  state.usage = { ...state.usage, ...(data.usage || {}) }
-  state.turnUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0, cachedInputTokens: 0, reasoningTokens: 0 }
-  state.aborted = false
-  state.error = null
-  state.finishReason = ''
-  send(content, extra)
-}
-
 watch(() => props.prefill, (value) => {
   if (!value) return
+  draftReferences.value = {}
   draft.value = value
   emit('consume-prefill')
   focusSender()

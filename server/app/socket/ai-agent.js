@@ -18,6 +18,8 @@ import { createSecureWs } from '../utils/ws-tool.js'
 import { parseCookies } from '../utils/verify-auth.js'
 import { getClientIP } from '../utils/tools.js'
 import { RuntimeState } from '../utils/runtime-state.js'
+import { resolveReferences } from '../ai/references.js'
+import { listSkills, skillEvents } from '../ai/skills/registry.js'
 import { runTurn } from '../ai/runtime.js'
 import { resolveApproval, clearSession, listPending } from '../ai/approval.js'
 import { clearBySession } from '../ai/output-store.js'
@@ -27,7 +29,7 @@ import { listConfiguredModels } from '../ai/provider.js'
 import { listToolMetadata } from '../ai/tools/registry.js'
 // 会话的读取走 REST（controller/agent-session.js），socket 只负责跑 turn。
 // 同一件事只留一条路径，避免两边行为漂移。
-import { createSession, getSession, appendTurn } from '../ai/session-store.js'
+import { createSession, getSession, appendTurn, prepareUserEdit } from '../ai/session-store.js'
 import { resolveTerminalDispatch, reportTerminalDispatchProgress, clearTerminalDispatchBySession } from '../ai/terminal-dispatch.js'
 import { claimSessionRun, releaseSessionRun } from '../ai/session-run-lock.js'
 
@@ -52,9 +54,8 @@ function resolveOperator(socket) {
   return `${ sessionTag }@${ ip }`
 }
 
-/** socket.id -> { controller, sessionId, running } */
+/** socket.id -> { controller, sessionId, scope, editing } */
 const active = new Map()
-const starting = new Set()
 
 function createEmitter(socket) {
   return (payload) => {
@@ -81,6 +82,10 @@ function abortActive(socketId) {
 export default (httpServer) => {
   const serverIo = createSecureWs(httpServer, '/ai-agent')
 
+  const publishSkills = skills => serverIo.emit('agent_event', { type: 'skills_updated', skills })
+  skillEvents.on('change', publishSkills)
+  httpServer.once('close', () => skillEvents.off('change', publishSkills))
+
   serverIo.on('connection', (socket) => {
     const operator = resolveOperator(socket)
     logger.info(`ai-agent websocket 已连接: ${ operator }`)
@@ -90,7 +95,8 @@ export default (httpServer) => {
 
     // 连接建立后先告诉前端可用的模型与权限预设，避免前端再发一轮 HTTP
     Promise.all([listConfiguredModels(), listToolMetadata()])
-      .then(([config, tools]) => {
+      .then(async ([config, tools]) => {
+        const skills = await listSkills()
         emit({
           type: 'ready',
           models: config.models,
@@ -98,6 +104,7 @@ export default (httpServer) => {
           presets: Object.values(PRESETS).map(({ key, label, desc }) => ({ key, label, desc })),
           defaultPreset: DEFAULT_PRESET,
           plusAvailable: isPlusAvailable(),
+          skills,
           tools
         })
       })
@@ -112,32 +119,48 @@ export default (httpServer) => {
       // 全局助手统一按面板范围工作，忽略旧客户端的选择；终端仍须显式绑定。
       const selectedHostIds = scope === 'terminal' && Array.isArray(hostIds) ? hostIds : []
 
-      if (active.get(socket.id)?.running || starting.has(socket.id)) {
+      if (active.has(socket.id)) {
         return emit({ type: 'error', message: '当前会话仍有任务在执行，请先停止' })
       }
       if (!input || typeof input !== 'string' || !input.trim()) {
         return emit({ type: 'error', message: '消息内容不能为空' })
       }
 
-      starting.add(socket.id)
-      let session
+      const editing = payload.editTurnIndex !== undefined
+      if ((editing || payload.sessionId) && (typeof payload.sessionId !== 'string' || !payload.sessionId)) {
+        return emit({ type: 'error', message: '无效的会话标识' })
+      }
+      if (scope === 'terminal' && (!hostId || !terminalContext || typeof terminalContext.output !== 'string'
+        || terminalContext.output.length > 16 * 1024 || selectedHostIds.length !== 1 || selectedHostIds[0] !== hostId)) {
+        return emit({ type: 'error', message: '终端 AI 缺少当前终端上下文或目标主机' })
+      }
+
+      const controller = new AbortController()
+      const entry = { controller, sessionId: '', scope, editing }
+      active.set(socket.id, entry)
+      function lock(id) {
+        if (!claimSessionRun(id, socket.id)) throw new Error('该会话正在其他客户端执行，请稍后再试')
+        entry.sessionId = id
+      }
+
       try {
-        // 会话由后端持有：前端只发本轮输入，历史不经过网络来回搬，
-        // 也就不存在前端改写历史绕过权限的可能
-        session = payload.sessionId ? await getSession(payload.sessionId) : null
-        if (session && (session.scope || 'ops') !== scope) {
-          starting.delete(socket.id)
-          return emit({ type: 'error', message: '不能在不同类型的 AI 会话之间混用历史' })
+        // 已有会话从读取历史开始持锁，编辑和重新生成始终使用同一次引用校验。
+        if (payload.sessionId) lock(payload.sessionId)
+        let references
+        try {
+          references = await resolveReferences(payload, scope)
+        } catch (error) {
+          return emit({ type: 'error', message: error.message, referencesRejected: true })
         }
-        if (scope === 'terminal' && (!hostId || !terminalContext || typeof terminalContext.output !== 'string' || terminalContext.output.length > 16 * 1024 || selectedHostIds.length !== 1 || selectedHostIds[0] !== hostId)) {
-          starting.delete(socket.id)
-          return emit({ type: 'error', message: '终端 AI 缺少当前终端上下文或目标主机' })
-        }
-        if (session && scope === 'terminal' && session.hostId !== hostId) {
-          starting.delete(socket.id)
-          return emit({ type: 'error', message: '当前终端与历史会话主机不一致' })
-        }
-        if (!session) {
+        if (socket.disconnected) return
+        if (controller.signal.aborted) return emit({ type: 'stopped' })
+        let session
+        if (payload.sessionId) {
+          session = await getSession(payload.sessionId)
+          if (!session) throw new Error('会话不存在，请刷新后再试')
+          if ((session.scope || 'ops') !== scope) throw new Error('不能在不同类型的 AI 会话之间混用历史')
+          if (scope === 'terminal' && session.hostId !== hostId) throw new Error('当前终端与历史会话主机不一致')
+        } else {
           session = await createSession({
             hostIds: selectedHostIds,
             modelId,
@@ -145,81 +168,85 @@ export default (httpServer) => {
             scope,
             hostId: scope === 'terminal' ? hostId : ''
           })
+          lock(session.id)
           emit({ type: 'session_created', session: { id: session.id, title: session.title } })
         }
-      } catch (error) {
-        starting.delete(socket.id)
-        return emit({ type: 'error', message: `会话初始化失败: ${ error.message }` })
-      }
+        if (socket.disconnected) return
+        if (controller.signal.aborted) return emit({ type: 'stopped' })
+        // 长会话落盘时会丢弃过早的轮次，旧页面即使拿到最新时间戳也可能指向错误的消息。
+        if (editing && (payload.editUpdatedAt !== session.updatedAt
+          || payload.editTurnCount !== session.messages.filter(message => message.role === 'user').length)) {
+          throw new Error('会话已变更，请重新打开会话后再编辑')
+        }
+        const editSession = editing ? prepareUserEdit(session, payload.editTurnIndex, input) : undefined
+        const pendingApprovals = listPending(session.id)
+        if (pendingApprovals.length) emit({ type: 'pending_approvals', items: pendingApprovals })
 
-      if (socket.disconnected) {
-        starting.delete(socket.id)
-        return
-      }
-      if (!claimSessionRun(session.id, socket.id)) {
-        starting.delete(socket.id)
-        return emit({ type: 'error', message: '该会话正在其他客户端执行，请稍后再试' })
-      }
+        const requestedMode = normalizeMode(requestedPermission === undefined ? session.permission : requestedPermission)
+        const turnCreatedAt = Date.now()
+        const userMessage = { role: 'user', content: input }
+        let turnResult
+        let endEvent
+        // 编辑成功必须等到落盘再通知前端，避免客户端提前丢弃旧分支。
+        const onEvent = event => {
+          if (editing && ['finish', 'error', 'aborted'].includes(event.type)) endEvent = event
+          else emit(event)
+        }
+        try {
+          turnResult = await runTurn({
+            sessionId: session.id,
+            editSession,
+            userId: operator,
+            userMessage,
+            modelId: modelId || session.modelId,
+            permission: requestedMode,
+            hostIds: selectedHostIds,
+            usedHostIds,
+            scope,
+            terminalHostId: scope === 'terminal' ? hostId : undefined,
+            terminalPermission: scope === 'terminal' ? requestedMode : undefined,
+            terminalContext: scope === 'terminal' ? terminalContext : undefined,
+            signal: controller.signal,
+            emit: onEvent
+          }, references)
+        } catch (error) {
+          if (editing) throw error
+          emit({ type: 'error', message: error.message })
+        }
 
-      const controller = new AbortController()
-      active.set(socket.id, { controller, sessionId: session.id, running: true, scope })
-      starting.delete(socket.id)
-
-      // 前端重连后把仍在挂起的审批重放一遍，否则用户看不到待确认项
-      const pendingApprovals = listPending(session.id)
-      if (pendingApprovals.length) {
-        emit({ type: 'pending_approvals', items: pendingApprovals })
-      }
-
-      const requestedMode = normalizeMode(requestedPermission === undefined ? session.permission : requestedPermission)
-      const turnCreatedAt = Date.now()
-      const userMessage = { role: 'user', content: input }
-      let turnResult = null
-
-      try {
-        // 历史的读取（含按需压缩）由 runtime 负责 —— 压缩要用到模型，
-        // 而模型是 runtime 解析的，放在这里会多解析一次、也容易两处不一致。
-        // 写入仍由本层负责，见 finally 里的 appendTurn。
-        turnResult = await runTurn({
-          sessionId: session.id,
-          userId: operator,
-          userMessage,
-          modelId: modelId || session.modelId,
+        const failedEdit = editing && (controller.signal.aborted || socket.disconnected || endEvent?.type === 'error'
+          || ['abort', 'error'].includes(turnResult.finishReason) || !turnResult.responseMessages?.length)
+        const patch = {
+          editSession,
           permission: requestedMode,
-          hostIds: selectedHostIds,
-          usedHostIds,
-          scope,
-          terminalHostId: scope === 'terminal' ? hostId : undefined,
-          terminalPermission: scope === 'terminal' ? requestedMode : undefined,
-          terminalContext: scope === 'terminal' ? terminalContext : undefined,
-          signal: controller.signal,
-          emit
+          newMessages: [userMessage, ...(turnResult?.responseMessages || [])],
+          createdAt: turnCreatedAt,
+          references: references.meta,
+          toolMeta: turnResult?.toolMeta,
+          usage: turnResult?.usage
+        }
+        if (failedEdit) {
+          // 已执行的操作不能随中止丢失，单独保存其记录，保留原会话。
+          const event = controller.signal.aborted ? { type: 'stopped' }
+            : endEvent && endEvent.type !== 'finish' ? endEvent : { type: 'error', message: '编辑未完成，原会话已保留' }
+          if (Object.keys(turnResult.toolMeta || {}).length || patch.newMessages.some(msg => msg.role === 'tool')) {
+            const branch = await appendTurn(session.id, { ...patch, interruptedEdit: true })
+            event.interruptedSessionId = branch.id
+          }
+          return emit(event)
+        }
+        const saved = await appendTurn(session.id, patch)
+        if (endEvent) emit(endEvent)
+        emit({
+          type: 'session_saved',
+          session: { id: saved.id, title: saved.title, usage: saved.usage, updatedAt: saved.updatedAt }
         })
       } catch (error) {
         logger.error(`[ai-agent] turn 失败: ${ error.message }`)
         emit({ type: 'error', message: error.message })
       } finally {
-        // 即使 turn 失败或被中断也要落盘：用户的输入不能丢，
-        // 已产生的工具调用也必须连同结果一起存，否则历史会残缺
-        try {
-          const saved = await appendTurn(session.id, {
-            permission: requestedMode,
-            newMessages: [userMessage, ...(turnResult?.responseMessages || [])],
-            createdAt: turnCreatedAt,
-            toolMeta: turnResult?.toolMeta,
-            usage: turnResult?.usage
-          })
-          emit({
-            type: 'session_saved',
-            session: { id: saved.id, title: saved.title, usage: saved.usage, updatedAt: saved.updatedAt }
-          })
-        } catch (error) {
-          logger.error(`[ai-agent] 会话落盘失败: ${ error.message }`)
-        }
-
-        const entry = active.get(socket.id)
-        if (entry?.controller === controller) active.delete(socket.id)
-        releaseSessionRun(session.id, socket.id)
+        active.delete(socket.id)
+        if (entry.sessionId) releaseSessionRun(entry.sessionId, socket.id)
         if (scope === 'ops' && (socket.disconnected || controller.signal.aborted)) {
           releaseHosts(usedHostIds)
           usedHostIds.clear()
@@ -236,7 +263,7 @@ export default (httpServer) => {
 
     socket.on('ws_agent_stop', () => {
       abortActive(socket.id)
-      emit({ type: 'stopped' })
+      if (!active.get(socket.id)?.editing) emit({ type: 'stopped' })
     })
 
     socket.on('ws_terminal_command_result', (payload = {}) => {
@@ -249,7 +276,6 @@ export default (httpServer) => {
     })
 
     socket.on('disconnect', () => {
-      starting.delete(socket.id)
       const entry = active.get(socket.id)
       abortActive(socket.id)
       if (entry?.sessionId) {

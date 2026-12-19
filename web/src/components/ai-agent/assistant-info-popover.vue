@@ -39,7 +39,7 @@
       <div v-if="availableTools.length" class="tool_list">
         <div v-for="tool in availableTools" :key="tool.name" class="tool_item">
           <div class="tool_name">
-            <strong>{{ toolLabel(tool.name) }}</strong>
+            <strong>{{ tool.displayName || TOOL_LABELS[tool.name] || tool.name }}</strong>
             <code>{{ tool.name }}</code>
             <span :class="agentToolAccessClass(tool)">
               {{ agentToolAccessLabel(tool, plusAvailable) }}
@@ -121,7 +121,8 @@ const contextDescription = computed(() => {
   if (props.scope === 'terminal') {
     return `当前绑定终端：${ props.hostName || '当前主机' }`
   }
-  return '无需预选主机；仅在任务需要时查询和确定目标'
+  if (props.selectedHostCount) return `本轮主机操作限于已引用的 ${ props.selectedHostCount } 台服务器`
+  return '输入 @ 可引用 Skill 和服务器，也可以直接让助手创建、查看、修改或删除 Skill。'
 })
 
 const emptyDescription = computed(() => {
@@ -134,10 +135,6 @@ const toolNotice = computed(() => (
     ? '在目标主机策略允许的范围内，仅拦截内置永久拒绝命令，其余工具调用自动执行。'
     : '工具按权限模式和目标主机策略执行；高危操作需要确认，永久禁止的操作始终拦截。'
 ))
-
-function toolLabel(name) {
-  return TOOL_LABELS[name] || name
-}
 
 function shortDescription(description) {
   const text = String(description || '').trim()

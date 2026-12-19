@@ -12,6 +12,7 @@ import { getLog, revokeAllLoginSessions, revokeLoginSid } from '../controller/se
 import { getIpAccessRules, rejectLegacyIpAccessApi, saveIpAccessRules } from '../controller/ipAccess.js'
 import { getAIConfig, saveAIConfig, getAIModels, updateAIPreferences } from '../controller/chat.js'
 import { getAgentSessions, getAgentSessionDetail, updateAgentSession, forkAgentSession, removeAgentSession, clearAgentSessions, editAgentSessionMessage } from '../controller/agent-session.js'
+import { getAgentSkills, addAgentSkill, editAgentSkill, removeAgentSkill } from '../controller/agent-skill.js'
 import { getAgentMcpServers, addAgentMcpServer, editAgentMcpServer, removeAgentMcpServer, testAgentMcpConnection, discoverAgentMcpServer } from '../controller/agent-mcp.js'
 import { getProxyList, addProxy, updateProxy, removeProxy } from '../controller/proxy.js'
 import { getServerListConfig, saveServerListConfig } from '../controller/server-list-config.js'
@@ -396,6 +397,13 @@ const aiConfig = [
   }
 ]
 
+const agentSkills = [
+  { method: 'get', path: '/agent/skills', controller: getAgentSkills },
+  { method: 'post', path: '/agent/skills', controller: addAgentSkill },
+  { method: 'put', path: '/agent/skills/:id', controller: editAgentSkill },
+  { method: 'delete', path: '/agent/skills/:id', controller: removeAgentSkill }
+]
+
 const agentMcp = [
   {
     method: 'get',
@@ -527,6 +535,7 @@ export default [].concat(
   log,
   ipAccess,
   aiConfig,
+  agentSkills,
   agentMcp,
   proxy,
   terminalSettingsRoutes,

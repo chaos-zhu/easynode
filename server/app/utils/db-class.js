@@ -13,6 +13,7 @@ import {
   plusDBPath,
   aiConfigDBPath,
   agentSessionDBPath,
+  agentSkillDBPath,
   agentMcpServerDBPath,
   favoriteSftpDBPath,
   proxyDBPath,
@@ -173,6 +174,17 @@ export class AgentSessionDB {
   }
   getInstance() {
     return AgentSessionDB.instance
+  }
+}
+
+export class AgentSkillDB {
+  constructor() {
+    if (!AgentSkillDB.instance) {
+      AgentSkillDB.instance = new Datastore({ filename: agentSkillDBPath, autoload: true })
+    }
+  }
+  getInstance() {
+    return AgentSkillDB.instance
   }
 }
 
