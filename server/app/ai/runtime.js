@@ -12,6 +12,7 @@
 import { streamText, stepCountIs } from 'ai'
 import { createHash } from 'node:crypto'
 import { resolveModel } from './provider.js'
+import { redact } from './redact.js'
 import { resolveReferences, publicReferences, withReferences } from './references.js'
 import { prepareSkillChange, skillMutations } from './skills/management.js'
 import { buildTools } from './tools/index.js'
@@ -627,16 +628,10 @@ export async function runTurn(params, resolvedReferences) {
     try {
       return await streamOnce({ model, system, messages: working, tools, ctx, maxSteps, toolMeta, emit, signal })
     } catch (error) {
-      const retryable = attempt === 0 && !signal?.aborted && isContextLengthError(error)
+      const retryable = attempt === 0 && !signal?.aborted && (isContextLengthError(error) || isContextLengthError(error?.cause))
       if (!retryable) {
-        // streamOnce 在已有输出时会自行上报，避免重复推送 error 事件
-        if (!error.alreadyReported) {
-          logger.error(`[ai-runtime] turn 执行失败: ${ error.message }`)
-          emit({ type: 'error', message: error.message })
-        }
-        // 已经执行过工具的话，把这部分结果返回而不是抛出 ——
-        // 调用方据此落盘，历史才不会缺一块
-        if (error.partialResult) return { ...error.partialResult, error: error.message }
+        // 未产生输出的异常由 socket 层统一通知，避免重复发送两次 error。
+        logger.error(`[ai-runtime] session=${ sessionId } turn 执行失败: ${ error.message }`)
         throw error
       }
 
@@ -653,8 +648,7 @@ export async function runTurn(params, resolvedReferences) {
       })
       if (!forced.compacted) {
         // 已经压无可压，说明单轮内容本身就超限，如实报错
-        emit({ type: 'error', message: `上下文超出模型限制，且已无可压缩的历史：${ error.message }` })
-        throw error
+        throw new Error(`上下文超出模型限制，且已无可压缩的历史：${ error.message }`, { cause: error })
       }
       working = forced.messages
       emitCompaction(emit, forced)
@@ -689,6 +683,36 @@ function emitCompaction(emit, result) {
   })
 }
 
+// 工具调用前的进度说明也会进入累计文本，只有最后一步能说明模型是否给出了答复。
+function incompleteTurn(finishReason, lastStep, maxSteps, streamError) {
+  const hasText = Boolean(lastStep.text.trim())
+  const hasTools = lastStep.toolCalls.length > 0
+  // 流内局部错误可能已恢复，以实际完成的回答为准。
+  if (finishReason === 'stop' && hasText && !hasTools) return
+  if (isContextLengthError(streamError)) {
+    return { failed: true, warning: '模型上下文超限，本轮未完成。请缩小问题范围或新建会话。' }
+  }
+  if (finishReason === 'error' || streamError) {
+    return { failed: true, warning: '模型响应出错，本轮未完成。' }
+  }
+  if (finishReason === 'content-filter') {
+    return { failed: true, warning: '模型服务的内容过滤规则中止了本轮回答。' }
+  }
+  if (finishReason === 'length') {
+    return { failed: !hasText && !hasTools, warning: '模型达到输出长度限制，回答可能不完整。可发送“继续”接着处理。' }
+  }
+  if (hasTools && lastStep.stepNumber + 1 >= maxSteps) {
+    return { warning: `本轮已达到最大迭代次数（${ maxSteps } 次），模型尚未总结工具结果。可发送“继续”接着处理。` }
+  }
+  if (finishReason === 'tool-calls' || hasTools) {
+    return { failed: true, warning: '工具调用后模型未继续回答。请先核对工具结果，再决定是否继续。' }
+  }
+  if (finishReason !== 'stop') {
+    return { failed: !hasText, warning: '模型响应未正常结束，回答可能不完整。' }
+  }
+  return { failed: true, warning: '模型未返回回答正文。可发送“继续”接着处理。' }
+}
+
 /**
  * 跑一次流式请求并把事件映射出去。
  *
@@ -699,6 +723,9 @@ async function streamOnce({ model, system, messages, tools, ctx, maxSteps, toolM
   let accumulated = ''
   let produced = false
   let awaitingModelAfterTool = null
+  let streamError
+  let lastStep
+  const completedMessages = []
 
   const result = streamText({
     model,
@@ -707,6 +734,15 @@ async function streamOnce({ model, system, messages, tools, ctx, maxSteps, toolM
     tools,
     toolApproval: createToolApproval(ctx),
     stopWhen: stepCountIs(maxSteps),
+    onStepEnd(step) {
+      // 续答流异常时 SDK 可能拒绝整个 responseMessages，保留已完成步骤用于落盘。
+      lastStep = step
+      completedMessages.push(...step.response.messages)
+    },
+    // SDK 默认会打印完整请求，日志只记定位信息，错误详情由 fullStream 脱敏后发送。
+    onError({ error }) {
+      logger.warn(`[ai-runtime] session=${ ctx.sessionId } stream_error=${ error?.name || 'error' } status=${ error?.statusCode || '-' }`)
+    },
     abortSignal: signal
   })
 
@@ -733,6 +769,10 @@ async function streamOnce({ model, system, messages, tools, ctx, maxSteps, toolM
       // 一旦有内容产出就不能再重试，否则前端会看到两遍
       if (VISIBLE_PARTS.has(part.type)) produced = true
       switch (part.type) {
+        case 'start-step':
+          streamError = undefined
+          break
+
         case 'text-delta':
           accumulated += part.text
           emit({ type: 'text_delta', text: part.text })
@@ -788,7 +828,8 @@ async function streamOnce({ model, system, messages, tools, ctx, maxSteps, toolM
         case 'error':
           // 流内的 error 片段不等于整轮失败（后续 step 可能仍会产出），
           // 用独立类型上报，避免前端据此把工具卡片全标成失败
-          emit({ type: 'stream_error', message: String(part.error?.message || part.error) })
+          streamError = part.error
+          emit({ type: 'stream_error', message: streamErrorMessage(streamError) })
           break
 
         default:
@@ -803,39 +844,58 @@ async function streamOnce({ model, system, messages, tools, ctx, maxSteps, toolM
       result.responseMessages
     ])
 
-    emit({ type: 'finish', finishReason, usage, text: accumulated })
-    return { finishReason, usage, text: accumulated, responseMessages, toolMeta }
+    signal?.throwIfAborted()
+    // 有些兼容接口用 HTTP 200 的流内错误报告超限，SDK 仍会正常结算本轮。
+    if (!produced && isContextLengthError(streamError)) throw streamError
+    const incomplete = incompleteTurn(finishReason, lastStep, maxSteps, streamError)
+    const turn = { finishReason, usage, text: accumulated, responseMessages, toolMeta }
+    if (incomplete) {
+      const { warning, failed } = incomplete
+      logger.warn(`[ai-runtime] session=${ ctx.sessionId } scope=${ ctx.scope } reason=${ finishReason } steps=${ lastStep.stepNumber + 1 }/${ maxSteps } ${ warning }`)
+      turn.warning = warning
+      if (failed) {
+        const message = streamError ? `${ warning } ${ streamErrorMessage(streamError) }` : warning
+        emit({ type: 'error', message })
+        return { ...turn, finishReason: 'error', error: message }
+      }
+    }
+    emit({ type: 'finish', finishReason, usage, text: accumulated, warning: turn.warning })
+    return turn
   } catch (error) {
     // 中断或失败时都要把已产生的消息交出去。丢掉的话，历史里会留下
     // "有 tool-call 没有 tool-result"的残缺记录，更糟的是模型已经真的
     // 在主机上执行过命令，却没有任何记录
-    const partial = await collectPartialMessages(result)
+    const partial = await collectPartialMessages(result, completedMessages)
 
     if (signal?.aborted) {
       emit({ type: 'aborted', text: accumulated })
       return { finishReason: 'abort', usage: null, text: accumulated, responseMessages: partial, toolMeta }
     }
-    // 还没产出任何内容时把错误原样抛出，交给上层判断能否压缩重试；
-    // 已经产出过就不能重试（会重复输出），把部分结果带上一起抛，
-    // 让 socket 层仍然能把这一轮落盘
-    if (!produced) throw error
+    // 只有尚未产出内容时才允许上层尝试压缩重试。
+    const message = streamErrorMessage(streamError || error)
+    if (!produced) {
+      const cause = streamError || error
+      throw new Error(message, { cause })
+    }
 
-    logger.error(`[ai-runtime] turn 执行失败: ${ error.message }`)
-    emit({ type: 'error', message: error.message })
-    throw Object.assign(error, {
-      alreadyReported: true,
-      partialResult: { finishReason: 'error', usage: null, text: accumulated, responseMessages: partial, toolMeta }
-    })
+    // 已执行过工具时直接返回部分结果，不能让上下文压缩重试再次执行命令。
+    const warning = '模型响应中断，本轮未完成。'
+    logger.error(`[ai-runtime] session=${ ctx.sessionId } scope=${ ctx.scope } reason=interrupted steps=${ (lastStep?.stepNumber ?? -1) + 1 }/${ maxSteps } ${ warning }`)
+    emit({ type: 'error', message: `${ warning } ${ message }` })
+    return { finishReason: 'error', error: message, warning, usage: null, text: accumulated, responseMessages: partial, toolMeta }
   } finally {
     await ctx.mcpClients.close()
   }
 }
 
-/** 尽力取出流已产生的消息，取不到就返回空数组，不能因此再抛错 */
-async function collectPartialMessages(result) {
+function streamErrorMessage(error) {
+  return redact(String(error?.message || error)).text.slice(0, 500)
+}
+
+async function collectPartialMessages(result, completedMessages) {
   try {
     return await result.responseMessages
   } catch {
-    return []
+    return completedMessages
   }
 }

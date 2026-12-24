@@ -100,6 +100,8 @@
         <span>正在思考…</span>
       </div>
 
+      <div v-if="message.warning" class="turn_warning" role="status">{{ message.warning }}</div>
+
       <div v-if="showAssistantActions" class="assistant_actions">
         <button
           type="button"
@@ -455,6 +457,13 @@ function formatTokens(value) {
       .is_spin {
         animation: msg_spin 1s linear infinite;
       }
+    }
+
+    .turn_warning {
+      margin-top: 8px;
+      color: var(--el-color-warning);
+      font-size: 13px;
+      overflow-wrap: anywhere;
     }
 
     .assistant_actions {

@@ -113,6 +113,8 @@ export function applyEvent(state, event) {
       state.running = true
       state.waitingForModel = false
       state.error = null
+      state.streamWarning = null
+      state.finishReason = ''
       // 本轮用量单独计，与会话累计量分开。混在一起会导致第二轮开始时
       // finish 用本轮总量覆盖掉累计值，出现"数字先涨后跌再涨"的闪烁
       state.turnUsage = emptyUsage()
@@ -282,12 +284,13 @@ export function applyEvent(state, event) {
       state.running = false
       state.waitingForModel = false
       state.finishReason = event.finishReason
-      state.completionId = (state.completionId || 0) + 1
+      const message = current()
+      if (event.warning && message?.role === 'assistant') message.warning = event.warning
+      if (!event.warning) state.completionId = (state.completionId || 0) + 1
       // 用 totalUsage 校正本轮估算；会话累计量由 session_saved 从库里带回，
       // 那才是权威值
       if (event.usage) {
         state.turnUsage = pickUsage(event.usage)
-        const message = current()
         if (message?.role === 'assistant') message.usage = pickUsage(event.usage)
       }
       break
@@ -447,7 +450,14 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
   let activeTurnMeta = null
   let lastAssistantMessage = null
 
-  const sealTurnUsage = () => {
+  const sealTurn = () => {
+    if (activeTurnMeta?.warning) {
+      if (!lastAssistantMessage) {
+        lastAssistantMessage = createAssistantMessage()
+        messages.push(lastAssistantMessage)
+      }
+      lastAssistantMessage.warning = activeTurnMeta.warning
+    }
     if (lastAssistantMessage && activeTurnMeta?.usage) {
       lastAssistantMessage.usage = pickUsage(activeTurnMeta.usage)
     }
@@ -458,7 +468,7 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
     if (!raw?.role) continue
 
     if (raw.role === 'user') {
-      sealTurnUsage()
+      sealTurn()
       activeTurnMeta = turnMeta[userTurnIndex] || null
       const { text, references } = inlineMessage(joinText(raw.content), activeTurnMeta || {})
       messages.push({
@@ -532,7 +542,7 @@ export function fromModelMessages(modelMessages = [], toolMeta = {}, turnMeta = 
     }
   }
 
-  sealTurnUsage()
+  sealTurn()
 
   // 历史里仍处于 running 的调用说明当时被打断了，还原成失败态而不是转圈
   for (const part of toolParts.values()) {

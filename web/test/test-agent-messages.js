@@ -291,6 +291,32 @@ expect(
   expect('流内错误不动工具状态', state.messages[0].parts[0].status, ToolStatus.RUNNING)
   expect('流内错误记为警告', state.streamWarning, '某个 step 出错')
   expect('流内错误不置整轮错误', state.error, null)
+  feed(state, [{ type: 'error', message: '模型续答失败' }, { type: 'turn_start' },])
+  expect('新一轮清除流内错误', state.streamWarning, null)
+}
+
+{
+  const warning = '本轮已达到最大迭代次数（5 次）'
+  const state = feed(newState(), [
+    { type: 'turn_start' },
+    { type: 'tool_call', toolCallId: 't1', tool: 'terminal_command', input: {} },
+    { type: 'tool_result', toolCallId: 't1', output: { exitCode: 0 } },
+    { type: 'awaiting_model' },
+    { type: 'finish', finishReason: 'tool-calls', warning },
+  ])
+  expect('达到上限后显示原因', state.messages[0].warning, warning)
+  expect('保留工具成功状态', state.messages[0].parts[0].status, ToolStatus.DONE)
+  expect('不继续显示分析工具结果', state.waitingForModel, false)
+  expect('未总结不触发正常完成提示', state.completionId, 0)
+  const restored = fromModelMessages([
+    { role: 'user', content: '检查' },
+    { role: 'assistant', content: '检查中' },
+    { role: 'user', content: '继续' },
+    { role: 'user', content: '再次继续' },
+    { role: 'assistant', content: '已完成' },
+  ], {}, [{ warning }, { warning: '模型未返回回答正文' }, {},])
+  expect('历史显示对应轮次的未完成提示，兼容空回复', restored.filter(m => m.role === 'assistant').map(m => m.warning),
+    [warning, '模型未返回回答正文', undefined,])
 }
 
 console.log('\n========== 工具输出解包 ==========')

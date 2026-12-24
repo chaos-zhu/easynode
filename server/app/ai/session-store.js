@@ -326,6 +326,8 @@ export async function forkSession(id, turnIndex, messageIndex) {
   const retainedTurnMeta = (session.turnMeta || [])
     .slice(0, turnIndex + 1)
     .map((meta) => ({ ...meta, usage: meta?.usage ? { ...meta.usage } : undefined }))
+  // 从本轮中间分支时，原会话最后一步的中断原因不属于新分支。
+  if (retainedEnd < turnEnd) delete retainedTurnMeta[turnIndex]?.warning
   const usage = retainedTurnMeta.reduce((total, meta) => {
     const turnUsage = normalizeTurnUsage(meta?.usage)
     if (!turnUsage) return total
@@ -545,6 +547,7 @@ export async function saveCompaction(id, { summary, upTo }) {
  * @param {number} [payload.createdAt] 本轮用户消息发送时间
  * @param {object} [payload.toolMeta] toolCallId -> 展示用的附加信息
  * @param {object} [payload.usage] 本轮 token 用量
+ * @param {string} [payload.warning] 本轮未完成原因，仅供展示，不进入模型上下文
  */
 export async function appendTurn(id, payload = {}) {
   const session = payload.editSession || await getSession(id)
@@ -566,6 +569,7 @@ export async function appendTurn(id, payload = {}) {
       }
       if (index === 0 && payload.references) Object.assign(meta, payload.references)
       if (index === 0 && payload.usage) meta.usage = normalizeTurnUsage(payload.usage)
+      if (index === 0 && payload.warning) meta.warning = payload.warning
       return meta
     }
   )

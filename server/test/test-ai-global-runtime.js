@@ -41,6 +41,7 @@ globalThis.fetch = async (url, init) => {
   requests.push(JSON.parse(init.body))
   const reply = replies.shift()
   assert.ok(reply, '模型调用次数不能超过预设响应')
+  if (reply instanceof Response) return reply
   const delta = typeof reply === 'string'
     ? { content: reply }
     : { tool_calls: [{ index: 0, id: reply.id, type: 'function', function: { name: reply.name, arguments: JSON.stringify(reply.input) } }] }
@@ -53,7 +54,7 @@ globalThis.fetch = async (url, init) => {
   return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
 }
 
-async function turn(params, responses, approve = false, onEvent) {
+async function turn(params, responses, approve = false, onEvent, expectedError) {
   replies = [...responses]
   requests = []
   const events = []
@@ -71,7 +72,11 @@ async function turn(params, responses, approve = false, onEvent) {
     }
   })
   assert.equal(replies.length, 0)
-  assert.ok(!events.some(event => event.type === 'error'), JSON.stringify(events))
+  if (expectedError) {
+    assert.match(events.at(-1).message, expectedError)
+    assert.equal(events.at(-1).type, 'error')
+    assert.ok(!events.some(event => event.type === 'finish'))
+  } else assert.ok(!events.some(event => event.type === 'error'), JSON.stringify(events))
   return { result, events, usedHostIds }
 }
 
@@ -655,6 +660,93 @@ try {
   assert.equal(continuation.result.toolMeta[interrupted.id].failed, true)
   assert.equal(continuation.result.toolMeta[interrupted.id].outcome, 'interrupted')
   assert.ok(audit.some(line => line.includes('[ai-audit] exec') && line.includes('outcome=interrupted') && line.includes(interrupted.id)))
+
+  // 工具执行成功后，SDK 可能正常结束流，却没有返回最终答复。
+  const terminalParams = {
+    sessionId: terminal.id, scope: 'terminal', hostIds: [open._id], terminalHostId: open._id,
+    terminalPermission: 'review', terminalContext: { output: '' }
+  }
+  const commands = count => Array.from({ length: count }, () => call('terminal_command', { hostId: open._id, command: 'uptime' }))
+  function completeCommand(event) {
+    if (event.type === 'terminal_command_request') {
+      resolveTerminalDispatch(event.requestId, { ok: true, output: 'fixture output', exitCode: 0 })
+    }
+  }
+  const atLimit = await turn(terminalParams, commands(5), false, completeCommand)
+  assert.equal(requests.length, 5)
+  assert.match(atLimit.events.at(-1).warning, /最大迭代次数.*5 次/)
+  assert.equal(atLimit.result.responseMessages.at(-1).role, 'tool')
+  const justEnough = await turn(terminalParams, [...commands(4), '检查完毕'], false, completeCommand)
+  assert.equal(justEnough.events.at(-1).warning, undefined)
+  assert.equal(justEnough.result.text, '检查完毕')
+
+  function streamFrame(frame) {
+    return new Response(`data: ${ JSON.stringify(frame) }\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+  }
+  const end = (delta, reason) => streamFrame({ choices: [{ index: 0, delta, finish_reason: reason }] })
+  const limited = await turn(terminalParams, [end({ content: '未完' }, 'length')])
+  assert.match(limited.events.at(-1).warning, /输出长度/)
+  assert.equal(limited.result.text, '未完')
+  for (const [response, expected] of [
+    [end({ reasoning_content: '分析中' }, 'stop'), /未返回回答正文/],
+    [end({ reasoning_content: '分析中' }, 'length'), /输出长度/],
+    [end({}, null), /未正常结束/],
+    [end({}, 'content_filter'), /内容过滤/],
+    [streamFrame({ error: { message: 'fixture stream error' } }), /fixture stream error/],
+    [new Response(new ReadableStream({
+      start(controller) { controller.error(new Error('fixture connection lost')) }
+    }), { headers: { 'content-type': 'text/event-stream' } }), /fixture connection lost/],
+    [Response.json({ error: { message: 'maximum context length exceeded' } }, { status: 400 }), /maximum context length/]
+  ]) {
+    const [command] = commands(1)
+    const first = end({ content: '我继续检查', tool_calls: [{ index: 0, id: command.id, type: 'function',
+      function: { name: command.name, arguments: JSON.stringify(command.input) } }] }, 'tool_calls')
+    const failed = await turn(terminalParams, [first, response], false, completeCommand, expected)
+    assert.equal(requests.length, 2)
+    assert.equal(failed.events.filter(event => event.type === 'terminal_command_request').length, 1)
+    assert.equal(failed.result.finishReason, 'error')
+    assert.equal(failed.result.text, '我继续检查')
+    assert.equal(failed.result.responseMessages.find(message => message.role === 'tool').content[0].toolCallId, command.id)
+  }
+  await appendTurn(terminal.id, {
+    newMessages: [userMessage, ...atLimit.result.responseMessages], warning: atLimit.result.warning
+  })
+  assert.equal((await getSession(terminal.id)).turnMeta[0].warning, atLimit.result.warning)
+  assert.ok(!JSON.stringify((await loadForModel(terminal.id)).messages).includes(atLimit.result.warning))
+  const earlyBranch = await forkSession(terminal.id, 0, 1)
+  assert.equal(earlyBranch.turnMeta[0].warning, undefined, '从中间步骤分支不继承后续的终止原因')
+  assert.equal((await forkSession(terminal.id, 0)).turnMeta[0].warning, atLimit.result.warning)
+
+  // 已有可压缩历史时，工具后的超限也不可触发整轮重放。
+  const afterTool = await turn(terminalParams, [...commands(1),
+    streamFrame({ error: { message: 'maximum context length exceeded' } })], false, completeCommand, /上下文超限/)
+  assert.equal(requests.length, 2)
+  assert.ok(!afterTool.events.some(event => event.type === 'compacted'))
+
+  // 首步无输出时仍允许强制压缩一次。兼容 HTTP 错误和 200 流内错误两条路径。
+  for (const overflow of [
+    Response.json({ error: { message: 'maximum context length exceeded' } }, { status: 400 }),
+    streamFrame({ error: { message: 'maximum context length exceeded' } })
+  ]) {
+    const summary = Response.json({
+      id: 'summary', model: 'fixture', choices: [{ index: 0, message: { role: 'assistant', content: '此前摘要' }, finish_reason: 'stop' }]
+    })
+    const retried = await turn(terminalParams, [overflow, summary, '已恢复'])
+    assert.equal(requests.length, 3)
+    assert.equal(retried.events.filter(event => event.type === 'compacted').length, 1)
+    assert.ok(requests[2].messages.some(message => message.content?.includes('此前摘要')))
+    assert.equal(retried.result.text, '已恢复')
+    assert.equal(retried.result.warning, undefined)
+  }
+  const stop = new AbortController()
+  const stopped = await turn({ ...terminalParams, signal: stop.signal }, commands(1), false, event => {
+    if (event.type === 'terminal_command_request') stop.abort()
+  })
+  assert.equal(stopped.result.finishReason, 'abort')
+  assert.equal(stopped.events.at(-1).type, 'aborted')
+  assert.equal(stopped.events.filter(event => event.type === 'terminal_command_cancel').length, 1)
+  assert.ok(!stopped.events.some(event => event.type === 'finish' || event.warning))
+  console.log('迭代上限、空回复、截断和工具续答错误回归通过')
   console.log('全局助手运行、主机发现、审批目标、历史恢复与终端范围回归通过')
 } finally {
   globalThis.fetch = originalFetch

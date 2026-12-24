@@ -223,6 +223,7 @@ export default (httpServer) => {
           createdAt: turnCreatedAt,
           references: references.meta,
           toolMeta: turnResult?.toolMeta,
+          warning: turnResult?.warning,
           usage: turnResult?.usage
         }
         if (failedEdit) {

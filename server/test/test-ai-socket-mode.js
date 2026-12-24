@@ -40,6 +40,10 @@ const dependencies = {
       params.emit({ type: 'aborted' })
       return { finishReason: 'abort', responseMessages: [], toolMeta: { call: { tool: 'skill_get' } } }
     }
+    if (scenario === 'continuation-failed') {
+      params.emit({ type: 'error', message: '模型响应出错，详细错误' })
+      return { finishReason: 'error', warning: '模型响应出错', responseMessages: [{ role: 'tool', content: [] }] }
+    }
     params.emit({ type: 'finish' })
     return { finishReason: 'stop', responseMessages: [{ role: 'assistant', content: '修改结果' }] }
   },
@@ -150,6 +154,12 @@ await handlers.get('ws_agent_run')(edit)
 assert.ok(saved.at(-1).interruptedEdit)
 assert.ok(emitted.at(-1).interruptedSessionId)
 assert.equal(emitted.at(-1).type, 'aborted')
+scenario = 'continuation-failed'
+await handlers.get('ws_agent_run')(edit)
+assert.equal(saved.at(-1).interruptedEdit, true)
+assert.equal(saved.at(-1).warning, '模型响应出错')
+assert.equal(emitted.at(-1).type, 'error')
+assert.ok(emitted.at(-1).interruptedSessionId)
 console.log('编辑重发单次校验、锁冲突、过期版本、启动失败、保存失败、断开及停止通过')
 
 dependencies.skillEvents.emit('change', [])
