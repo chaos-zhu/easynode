@@ -202,11 +202,13 @@ void main() {
     'terminal model/mode preferences do not change mobile ops preferences',
     () async {
       await controller.setModel('terminal-model');
-      await controller.setMode('review');
+      await controller.setMode('authorized');
       expect(storage.agentModel, 'ops-model');
       expect(storage.agentMode, 'assist');
       expect(storage.terminalAgentModel, 'terminal-model');
-      expect(storage.terminalAgentMode, 'review');
+      expect(storage.terminalAgentMode, 'authorized');
+      await controller.setMode('review');
+      expect(storage.terminalAgentMode, 'assist');
     },
   );
 }
