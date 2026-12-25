@@ -35,11 +35,19 @@ const getNetIPInfo = async (searchIp = '') => {
       // 1000次/天(依赖IP计算调用次数)
       `https://ipapi.co${ searchIp ? `/${ searchIp }` : '' }/json`,
       // 国内IP138提供(无限制)
-      `https://sp1.baidu.com/8aQDcjqpAAV3otqbppnN2DJv/api.php?query=${ searchIp }&resource_id=5809`
+      `https://sp1.baidu.com/8aQDcjqpAAV3otqbppnN2DJv/api.php?query=${ searchIp }&resource_id=5809`,
+      // 1000次/天(无需密钥); 配置环境变量 IP2LOCATION_IO_KEY 后 50000次/月
+      `https://api.ip2location.io/?${ searchIp ? `ip=${ encodeURIComponent(searchIp) }&` : '' }format=json`
     ]
-    let result = await Promise.allSettled(ipUrls.map(url => request.get(url)))
+    let ip2locationIoKey = process.env.IP2LOCATION_IO_KEY
+    let result = await Promise.allSettled(ipUrls.map(url => {
+      if (ip2locationIoKey && url.startsWith('https://api.ip2location.io/')) {
+        return request.get(url, { headers: { Authorization: `Bearer ${ ip2locationIoKey }` } })
+      }
+      return request.get(url)
+    }))
 
-    let [ipApi, ipwho, ipdata, ipinfo, ipgeolocation, ipApi01, ip138] = result
+    let [ipApi, ipwho, ipdata, ipinfo, ipgeolocation, ipApi01, ip138, ip2locationIo] = result
 
     let searchResult = []
     if (ipApi.status === 'fulfilled') {
@@ -76,6 +84,11 @@ const getNetIPInfo = async (searchIp = '') => {
       let [res] = ip138.value?.data?.data || []
       let { origip: ip, location: country, city = '', regionName = '' } = res || {}
       searchResult.push({ ip, country, city: `${ regionName } ${ city }`, date })
+    }
+
+    if (ip2locationIo.status === 'fulfilled') {
+      let { ip, country_name: country, region_name: regionName = '', city_name: city = '' } = ip2locationIo.value?.data || {}
+      searchResult.push({ ip, country, city: `${ regionName || '' } ${ city || '' }`.trim(), date })
     }
     console.log(searchResult)
     let validInfo = searchResult.find(item => Boolean(item.country))
