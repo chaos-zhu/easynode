@@ -55,6 +55,18 @@ function stripAnsi(s = '') {
 
 const safeDelta = (curr, prev) => (curr >= prev ? curr - prev : 0)
 
+const hiddenMountPaths = [
+  '/boot', '/efi', '/dev', '/proc', '/sys', '/run',
+  '/snap', '/var/lib/snapd', '/var/lib/docker', '/var/lib/containerd',
+  '/var/lib/containers', '/var/lib/kubelet'
+]
+
+const isVisibleDrive = (filesystem, mountedOn) => {
+  // 保留普通块设备、云盘和 LVM，排除 tmpfs、overlay、回环设备、内存盘和光驱。
+  if (!filesystem.startsWith('/dev/') || /^\/dev\/(?:loop|ram|zram|sr|fd)\d/.test(filesystem)) return false
+  return !hiddenMountPaths.some(path => mountedOn === path || mountedOn.startsWith(path + '/'))
+}
+
 export default (httpServer) => {
   const serverIo = createSecureWs(httpServer, '/server-status')
 
@@ -226,6 +238,7 @@ export default (httpServer) => {
             jumpSshClients.push(...statusJumpSshClients || [])
 
             await initPersistentShell()
+            if (!shellReady) throw new Error('监控 SSH Shell 已关闭')
 
             // 开始监控
             startMonitoring()
@@ -273,21 +286,26 @@ export default (httpServer) => {
 
     // 初始化持久化 shell
     const initPersistentShell = async () => {
+      const client = targetSSHClient
+      let timeout
       return new Promise((resolve, reject) => {
         if (shellReady) return resolve()
-        if (!targetSSHClient) return reject(new Error('SSH client not ready'))
+        if (!client) return reject(new Error('SSH client not ready'))
+        timeout = setTimeout(() => reject(new Error('监控 SSH Shell 启动超时')), STATUS_SSH_CONNECT_TIMEOUT)
 
-        targetSSHClient.exec('/bin/bash --noprofile --norc -i', (err, stream) => {
+        // 采集命令只依赖 POSIX sh，兼容没有安装 Bash 的 Alpine / BusyBox。
+        client.exec('/bin/sh -s', (err, stream) => {
           if (err) {
             logger.error('创建持久化 shell 失败:', err.message)
             return reject(err)
           }
+          if (targetSSHClient !== client) {
+            stream.end()
+            return reject(new Error('监控 SSH 连接已关闭'))
+          }
           persistentShell = stream
-          shellReady = true
 
-          persistentShell.write('unset HISTFILE\n')
-          logger.info('server-status: 持久化 shell 已就绪')
-
+          const readyMarker = '__EZ_SHELL_READY__'
           let buffer = ''
           const handleData = (data) => {
             if (persistentShell !== stream) return
@@ -297,6 +315,14 @@ export default (httpServer) => {
             while ((index = buffer.indexOf('\n')) !== -1) {
               const line = buffer.slice(0, index).trimEnd()
               buffer = buffer.slice(index + 1)
+              if (!shellReady) {
+                if (line === readyMarker) {
+                  shellReady = true
+                  logger.info('server-status: 持久化 shell 已就绪')
+                  resolve()
+                }
+                continue
+              }
               if (!cmdQueue.length) continue // 无待解析命令
               const current = cmdQueue[0]
               // 判断是否到达结束标记
@@ -314,21 +340,31 @@ export default (httpServer) => {
             }
           }
 
-          stream.on('data', handleData)
-          stream.on('close', () => {
+          const handleClose = (error) => {
             if (persistentShell !== stream) return
-            rejectPendingCommands('监控 SSH Shell 已关闭')
-            shellReady = false
             persistentShell = null
-            statusData = {
-              ...statusData,
-              connect: false
+            shellReady = false
+            const reason = error?.message || '监控 SSH Shell 已关闭'
+            rejectPendingCommands(reason)
+            const entry = monitorMap.get(monitorKey)
+            if (entry?.statusData !== statusData) return reject(new Error(reason))
+
+            monitorMap.delete(monitorKey)
+            cleanupResources(reason)
+            const stopped = { ...statusData, connect: false, error: true, errorReason: reason }
+            for (const subscriber of entry.sockets) {
+              subscriber.emit('server_status_data', stopped)
             }
-            logger.warn('server-status: 持久化 shell 已关闭')
-          })
-          resolve()
+          }
+
+          stream.on('data', handleData)
+          stream.on('close', handleClose)
+          stream.on('error', handleClose)
+          stream.stderr.resume()
+          // SSH 接受 exec 请求时远端程序仍可能启动失败，收到标记后才能开始轮询。
+          stream.write(`export LC_ALL=C; echo ${ readyMarker }\n`)
         })
-      })
+      }).finally(() => clearTimeout(timeout))
     }
 
     // 向 shell 发送下一个队列中的命令
@@ -338,20 +374,13 @@ export default (httpServer) => {
       persistentShell.write(` ${ current.command }; echo ${ current.marker }\n`) // 每条命令后回显标记
     }
 
-    // --- 修改 executeCommand，使之优先使用持久化 shell -----
     const executeCommand = (command) => {
-      // 如果 shell 已就绪，则走队列逻辑
-      if (shellReady && persistentShell) {
-        return new Promise((resolve, reject) => {
-          const marker = `__EZCMD_END_${ ++cmdCounter }__`
-          const task = { command, resolve, reject, marker, output: '' }
-          cmdQueue.push(task)
-          // 如果这是队列里唯一任务，则立即发送
-          if (cmdQueue.length === 1) {
-            sendNextCommand()
-          }
-        })
-      }
+      if (!shellReady || !persistentShell) return Promise.reject(new Error('监控 SSH Shell 未就绪'))
+      return new Promise((resolve, reject) => {
+        const marker = `__EZCMD_END_${ ++cmdCounter }__`
+        cmdQueue.push({ command, resolve, reject, marker, output: '' })
+        if (cmdQueue.length === 1) sendNextCommand()
+      })
     }
 
     // 系统信息缓存（只获取一次的信息）
@@ -383,8 +412,9 @@ export default (httpServer) => {
       // 清理持久化 shell
       if (persistentShell) {
         rejectPendingCommands(`监控已停止: ${ reason }`)
-        persistentShell.end?.()
+        const stream = persistentShell
         persistentShell = null
+        stream.end()
       }
       shellReady = false
       cmdQueue.length = 0
@@ -448,7 +478,7 @@ export default (httpServer) => {
 
       // 获取CPU核心数
       try {
-        const cpuCountResult = await executeCommand('nproc')
+        const cpuCountResult = await executeCommand('nproc 2>/dev/null || grep -c "^processor" /proc/cpuinfo')
         cpuCount = parseInt(cpuCountResult) || 0
 
         // 如果nproc失败，尝试其他方法
@@ -688,29 +718,32 @@ export default (httpServer) => {
     // 获取所有磁盘信息
     const getDrivesInfo = async () => {
       try {
-        const dfOutput = await executeCommand('\\df -kP -x tmpfs -x devtmpfs -x proc -x sysfs -x overlay')
+        // BusyBox df 不支持 GNU 的 -x，统一在服务端按设备和挂载点筛选。
+        const dfOutput = await executeCommand('df -kP')
         const lines = dfOutput.split('\n').slice(1) // 去掉表头
-        const drives = []
-        lines.forEach(line => {
-          const parts = line.trim().split(/\s+/)
-          if (parts.length >= 6) {
-            const [filesystem, totalKb, usedKb, freeKb, usedPerc, mountedOn] = parts
-            if (!filesystem.startsWith('/dev')) return // 仅物理磁盘
-            const totalGb = parseInt(totalKb) / 1024 / 1024
-            if (totalGb < 3) return // 过滤掉小于3GB的挂载
-            const usedPercentage = parseFloat(usedPerc.replace('%', ''))
-            drives.push({
-              totalGb: totalGb.toFixed(1),
-              filesystem,
-              mountedOn,
-              usedGb: (parseInt(usedKb) / 1024 / 1024).toFixed(1),
-              freeGb: (parseInt(freeKb) / 1024 / 1024).toFixed(1),
-              usedPercentage: usedPercentage.toFixed(1),
-              freePercentage: (100 - usedPercentage).toFixed(1)
-            })
-          }
-        })
-        return drives
+        const drives = new Map()
+        for (const line of lines) {
+          const match = line.trim().match(/^(\S+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\d+)%\s+(.+)$/)
+          if (!match) continue
+          const [, filesystem, totalKb, usedKb, freeKb, usedPerc, mountedOn] = match
+          if (!isVisibleDrive(filesystem, mountedOn)) continue
+          // 同一设备多次挂载时只展示一次，优先保留根挂载点。
+          if (drives.has(filesystem) && mountedOn !== '/') continue
+
+          const totalGb = Number(totalKb) / 1024 / 1024
+          const precision = totalGb < 1 ? 2 : 1
+          const usedPercentage = Number(usedPerc)
+          drives.set(filesystem, {
+            totalGb: totalGb.toFixed(precision),
+            filesystem,
+            mountedOn,
+            usedGb: (Number(usedKb) / 1024 / 1024).toFixed(precision),
+            freeGb: (Number(freeKb) / 1024 / 1024).toFixed(precision),
+            usedPercentage: usedPercentage.toFixed(1),
+            freePercentage: (100 - usedPercentage).toFixed(1)
+          })
+        }
+        return [...drives.values()]
       } catch (error) {
         logger.error('获取磁盘信息失败:', error.message)
         return []
